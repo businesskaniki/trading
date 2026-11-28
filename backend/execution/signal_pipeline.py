@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable
 
+from app.broker.exceptions import MT5BridgeUnavailableError
 from app.events import EventBus, event_bus
 from app.events.strategy import StrategySignalEvent
 from app.schemas.execution import ExecutionStatus
+from app.services.mt5_bridge_service import MT5BridgeError
 from risk.models import BrokerMarginAssessment, RiskContext, RiskDecision
 from strategies.core.signal import SignalDirection, TradingSignal
 
@@ -99,6 +102,8 @@ class SignalRiskExecutionPipeline:
     must supply it for MT5 accounts and must not supply it for PaperBroker.
     """
 
+    BRIDGE_WARNING_INTERVAL_SECONDS = 60.0
+
     def __init__(
         self,
         *,
@@ -117,6 +122,9 @@ class SignalRiskExecutionPipeline:
         self._started = False
         self._stats = SignalPipelineStats()
 
+        self._bridge_unavailable = False
+        self._last_bridge_warning_at: float | None = None
+
     @property
     def started(self) -> bool:
         return self._started
@@ -130,6 +138,88 @@ class SignalRiskExecutionPipeline:
             "started": self._started,
             "stats": self._stats.as_dict(),
         }
+
+    @staticmethod
+    def _find_bridge_connectivity_error(
+        exc: BaseException,
+    ) -> BaseException | None:
+        """Find an MT5 connectivity exception anywhere in the exception chain."""
+
+        pending = [exc]
+        seen: set[int] = set()
+
+        while pending:
+            current = pending.pop()
+
+            if id(current) in seen:
+                continue
+
+            seen.add(id(current))
+
+            if isinstance(
+                current,
+                (MT5BridgeUnavailableError, MT5BridgeError),
+            ):
+                return current
+
+            if current.__cause__ is not None:
+                pending.append(current.__cause__)
+
+            if current.__context__ is not None:
+                pending.append(current.__context__)
+
+        return None
+
+    def _log_bridge_unavailable(
+        self,
+        *,
+        phase: str,
+        signal: TradingSignal,
+        exc: BaseException,
+    ) -> None:
+        """Log expected bridge outages at most once per warning interval."""
+
+        now = time.monotonic()
+
+        should_log = (
+            not self._bridge_unavailable
+            or self._last_bridge_warning_at is None
+            or now - self._last_bridge_warning_at
+            >= self.BRIDGE_WARNING_INTERVAL_SECONDS
+        )
+
+        self._bridge_unavailable = True
+
+        if not should_log:
+            return
+
+        self._last_bridge_warning_at = now
+
+        logger.warning(
+            "MT5 Bridge unavailable during signal pipeline: "
+            "phase=%s signal_id=%s strategy_id=%s symbol=%s "
+            "exception_type=%s message=%s. "
+            "Risk-approved signals will not be evaluated or submitted "
+            "until connectivity is restored.",
+            phase,
+            signal.signal_id,
+            signal.strategy_id,
+            signal.symbol,
+            type(exc).__name__,
+            exc,
+        )
+
+    def _mark_bridge_available(self) -> None:
+        """Record that the MT5 bridge is reachable again."""
+
+        if self._bridge_unavailable:
+            logger.info(
+                "MT5 Bridge connectivity restored. "
+                "Signal pipeline resumed normal operation."
+            )
+
+        self._bridge_unavailable = False
+        self._last_bridge_warning_at = None
 
     async def start(self) -> None:
         if self._started:
@@ -203,16 +293,24 @@ class SignalRiskExecutionPipeline:
                 "cause_type": type(cause).__name__ if cause else "",
                 "cause": str(cause)[:1000] if cause else "",
             }
-            logger.exception(
-                "Unable to construct RiskContext: "
-                "signal_id=%s strategy_id=%s symbol=%s "
-                "exception_type=%s cause_type=%s",
-                signal.signal_id,
-                signal.strategy_id,
-                signal.symbol,
-                type(exc).__name__,
-                type(cause).__name__ if cause else None,
-            )
+            bridge_error = self._find_bridge_connectivity_error(exc)
+            if bridge_error is not None:
+                self._log_bridge_unavailable(
+                    phase="risk_context",
+                    signal=signal,
+                    exc=bridge_error,
+                )
+            else:
+                logger.exception(
+                    "Unable to construct RiskContext: "
+                    "signal_id=%s strategy_id=%s symbol=%s "
+                    "exception_type=%s cause_type=%s",
+                    signal.signal_id,
+                    signal.strategy_id,
+                    signal.symbol,
+                    type(exc).__name__,
+                    type(cause).__name__ if cause else None,
+                )
             return None
 
         # 2. Evaluate risk. MT5 uses the split asynchronous path; PAPER and
@@ -242,15 +340,23 @@ class SignalRiskExecutionPipeline:
                             "exception_type": type(exc).__name__,
                             "message": str(exc)[:1000],
                         }
-                        logger.exception(
-                            "Broker margin assessment failed; signal will not be "
-                            "approved or submitted: signal_id=%s strategy_id=%s "
-                            "symbol=%s broker_symbol=%s",
-                            signal.signal_id,
-                            signal.strategy_id,
-                            signal.symbol,
-                            context.broker_symbol,
-                        )
+                        bridge_error = self._find_bridge_connectivity_error(exc)
+                        if bridge_error is not None:
+                            self._log_bridge_unavailable(
+                                phase="broker_margin",
+                                signal=signal,
+                                exc=bridge_error,
+                            )
+                        else:
+                            logger.exception(
+                                "Broker margin assessment failed; signal will not be "
+                                "approved or submitted: signal_id=%s strategy_id=%s "
+                                "symbol=%s broker_symbol=%s",
+                                signal.signal_id,
+                                signal.strategy_id,
+                                signal.symbol,
+                                context.broker_symbol,
+                            )
                         return None
 
                     decision = self._risk_engine.finalize(
@@ -267,6 +373,8 @@ class SignalRiskExecutionPipeline:
                 signal.symbol,
             )
             return None
+
+        self._mark_bridge_available()
 
         if not isinstance(decision, RiskDecision):
             logger.error(
@@ -326,28 +434,46 @@ class SignalRiskExecutionPipeline:
 
         try:
             result = await self._execution_engine.execute(decision)
-        except ExecutionRejectedError:
-            self._stats.execution_rejections += 1
-            logger.warning(
-                "Execution rejected: signal_id=%s decision_id=%s "
-                "strategy_id=%s symbol=%s",
-                signal.signal_id,
-                decision.decision_id,
-                signal.strategy_id,
-                signal.symbol,
-                exc_info=True,
-            )
+        except ExecutionRejectedError as exc:
+            bridge_error = self._find_bridge_connectivity_error(exc)
+            if bridge_error is not None:
+                self._stats.execution_unresolved += 1
+                self._log_bridge_unavailable(
+                    phase="execution",
+                    signal=signal,
+                    exc=bridge_error,
+                )
+            else:
+                self._stats.execution_rejections += 1
+                logger.warning(
+                    "Execution rejected: signal_id=%s decision_id=%s "
+                    "strategy_id=%s symbol=%s",
+                    signal.signal_id,
+                    decision.decision_id,
+                    signal.strategy_id,
+                    signal.symbol,
+                    exc_info=True,
+                )
             return decision
-        except Exception:
-            self._stats.execution_failures += 1
-            logger.exception(
-                "Execution Engine raised an exception: "
-                "signal_id=%s decision_id=%s strategy_id=%s symbol=%s",
-                signal.signal_id,
-                decision.decision_id,
-                signal.strategy_id,
-                signal.symbol,
-            )
+        except Exception as exc:
+            bridge_error = self._find_bridge_connectivity_error(exc)
+            if bridge_error is not None:
+                self._stats.execution_unresolved += 1
+                self._log_bridge_unavailable(
+                    phase="execution",
+                    signal=signal,
+                    exc=bridge_error,
+                )
+            else:
+                self._stats.execution_failures += 1
+                logger.exception(
+                    "Execution Engine raised an exception: "
+                    "signal_id=%s decision_id=%s strategy_id=%s symbol=%s",
+                    signal.signal_id,
+                    decision.decision_id,
+                    signal.strategy_id,
+                    signal.symbol,
+                )
             return decision
 
         execution_status = getattr(result, "status", None)

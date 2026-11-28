@@ -1,16 +1,18 @@
-
 from __future__ import annotations
 
 from typing import Any
 
 import MetaTrader5 as mt5
 
+from app.broker.errors import (
+    MT5ConnectionError,
+    is_mt5_connection_error,
+)
+
 
 class OrderBroker:
     """
     Low-level MetaTrader 5 order broker.
-
-    This class is intentionally thin.
 
     Responsibilities:
         - Call the MT5 Python API.
@@ -18,56 +20,104 @@ class OrderBroker:
         - Expose basic MT5 order/account error information.
         - Expose symbol information required by the order service.
 
-    Responsibilities that do NOT belong here:
-        - AQE business rules.
-        - Order lifecycle management.
-        - Response normalization.
-        - Broker-neutral mapping.
-        - Deciding whether a retcode represents a successful
-          application-level operation.
-
-    Those responsibilities belong to OrderService.
+    Business rules and order lifecycle management belong to OrderService.
     """
+
+    @staticmethod
+    def _raise_if_connection_error(operation: str) -> None:
+        """
+        Raise MT5ConnectionError only for terminal IPC failures.
+
+        Other MT5 errors retain their existing return-value behaviour.
+        """
+
+        error = mt5.last_error()
+
+        if is_mt5_connection_error(error):
+            raise MT5ConnectionError(
+                operation=operation,
+                mt5_error=error,
+            )
 
     @staticmethod
     def send(
         request: dict[str, Any],
     ) -> Any:
         """Submit an MT5 trade request."""
-        return mt5.order_send(request)
+
+        result = mt5.order_send(request)
+
+        if result is None:
+            OrderBroker._raise_if_connection_error("order submission")
+
+        return result
 
     @staticmethod
     def check(
         request: dict[str, Any],
     ) -> Any:
         """Validate an MT5 trade request without submitting it."""
-        return mt5.order_check(request)
+
+        result = mt5.order_check(request)
+
+        if result is None:
+            OrderBroker._raise_if_connection_error("order validation")
+
+        return result
 
     @staticmethod
     def orders() -> Any:
         """Retrieve all currently active/pending MT5 orders."""
-        return mt5.orders_get()
+
+        result = mt5.orders_get()
+
+        if result is None:
+            OrderBroker._raise_if_connection_error("active order retrieval")
+
+        return result
 
     @staticmethod
     def order(
         ticket: int,
     ) -> Any:
         """Retrieve an active/pending MT5 order by broker order ticket."""
-        return mt5.orders_get(ticket=ticket)
+
+        result = mt5.orders_get(ticket=ticket)
+
+        if result is None:
+            OrderBroker._raise_if_connection_error(
+                f"order retrieval for ticket {ticket}"
+            )
+
+        return result
 
     @staticmethod
     def symbol_info(
         symbol: str,
     ) -> Any:
         """Retrieve MT5 symbol metadata."""
-        return mt5.symbol_info(symbol)
+
+        result = mt5.symbol_info(symbol)
+
+        if result is None:
+            OrderBroker._raise_if_connection_error(
+                f"symbol information retrieval for {symbol}"
+            )
+
+        return result
 
     @staticmethod
     def symbol_info_tick(
         symbol: str,
     ) -> Any:
         """Retrieve the latest MT5 Bid/Ask tick for a symbol."""
-        return mt5.symbol_info_tick(symbol)
+
+        result = mt5.symbol_info_tick(symbol)
+
+        if result is None:
+            OrderBroker._raise_if_connection_error(f"tick retrieval for {symbol}")
+
+        return result
 
     @staticmethod
     def symbol_select(
@@ -78,12 +128,16 @@ class OrderBroker:
         Enable or disable a symbol in the MT5 terminal's
         Market Watch.
         """
-        return bool(
-            mt5.symbol_select(
-                symbol,
-                select,
-            )
+
+        result = mt5.symbol_select(
+            symbol,
+            select,
         )
+
+        if not result:
+            OrderBroker._raise_if_connection_error(f"symbol selection for {symbol}")
+
+        return bool(result)
 
     @staticmethod
     def last_error() -> Any:
@@ -108,6 +162,7 @@ class OrderBroker:
         Pending orders use ORDER_FILLING_RETURN according to
         the MT5 execution model.
         """
+
         order_filling_return = getattr(
             mt5,
             "ORDER_FILLING_RETURN",

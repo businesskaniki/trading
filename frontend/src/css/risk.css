@@ -1,19 +1,424 @@
-.risk-page { min-height: 100vh; padding: 32px; background: #080b12; color: #f8fafc; }
-.risk-page__header, .risk-page__toolbar, .risk-form__footer { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
-.risk-page__header { margin-bottom: 28px; }
-.risk-page__header h1 { margin: 0; font-size: 32px; }
-.risk-page__header p { color: #94a3b8; }
-.risk-page__toolbar { margin-bottom: 20px; padding: 18px 20px; border: 1px solid #172033; border-radius: 10px; background: #0d121c; }
-.risk-page label { display: grid; gap: 8px; color: #94a3b8; font-size: 13px; }
-.risk-page select, .risk-page input[type="number"] { min-width: 240px; padding: 11px 12px; border: 1px solid #334155; border-radius: 7px; background: #111827; color: #f8fafc; }
-.risk-enabled { color: #34d399; font-weight: 700; }
-.risk-disabled { color: #f87171; font-weight: 700; }
-.risk-form { padding: 24px; border: 1px solid #172033; border-radius: 10px; background: #0d121c; }
-.risk-toggle { display: flex !important; grid-template-columns: auto 1fr !important; align-items: center; margin-bottom: 24px; color: #f8fafc !important; }
-.risk-toggle input { width: 18px; height: 18px; }
-.risk-form__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-.risk-form__footer { margin-top: 28px; color: #94a3b8; }
-.risk-form__footer button { display: inline-flex; align-items: center; gap: 8px; padding: 11px 16px; border: 0; border-radius: 7px; background: #34d399; color: #07130e; font-weight: 700; cursor: pointer; }
-.risk-form__footer button:disabled { opacity: .6; cursor: not-allowed; }
-.risk-empty { padding: 30px; border: 1px solid #172033; border-radius: 10px; background: #0d121c; color: #94a3b8; }
-@media (max-width: 700px) { .risk-page { padding: 20px; } .risk-page__header, .risk-page__toolbar, .risk-form__footer { align-items: flex-start; flex-direction: column; } .risk-form__grid { grid-template-columns: 1fr; } .risk-page select, .risk-page input[type="number"] { min-width: 0; width: 100%; } }
+/* ==========================================================
+   RISK MANAGEMENT PAGE
+   ========================================================== */
+
+.risk-page {
+  box-sizing: border-box;
+  min-height: 100vh;
+  width: 100%;
+  padding: 32px;
+  background: #080b12;
+  color: #f8fafc;
+}
+
+.risk-page *,
+.risk-page *::before,
+.risk-page *::after {
+  box-sizing: border-box;
+}
+
+/* ==========================================================
+   PAGE HEADER
+   ========================================================== */
+
+.risk-page__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 28px;
+}
+
+.risk-page__header > div {
+  min-width: 0;
+}
+
+.risk-page__header > svg {
+  flex-shrink: 0;
+  width: 42px;
+  height: 42px;
+  color: #34d399;
+}
+
+.risk-page__header h1 {
+  margin: 6px 0 8px;
+  color: #f8fafc;
+  font-size: clamp(25px, 3vw, 32px);
+  font-weight: 750;
+  letter-spacing: -0.8px;
+}
+
+.risk-page__header p {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.risk-page .dashboard-eyebrow {
+  color: #34d399;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 1.6px;
+  text-transform: uppercase;
+}
+
+/* ==========================================================
+   ACCOUNT TOOLBAR
+   ========================================================== */
+
+.risk-page__toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 22px;
+  padding: 20px 22px;
+  border: 1px solid #1e293b;
+  border-radius: 12px;
+  background: #0d121c;
+}
+
+.risk-page__toolbar > label {
+  display: grid;
+  gap: 9px;
+  width: min(100%, 380px);
+  color: #cbd5e1;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.risk-page select,
+.risk-page input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  min-height: 43px;
+  padding: 10px 12px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  outline: none;
+  background: #111827;
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 14px;
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease,
+    background 0.2s ease;
+}
+
+.risk-page select {
+  cursor: pointer;
+}
+
+.risk-page select:focus,
+.risk-page input[type="number"]:focus {
+  border-color: #34d399;
+  box-shadow: 0 0 0 3px rgb(52 211 153 / 12%);
+}
+
+.risk-page input[type="number"]:disabled,
+.risk-page select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.risk-page input[type="number"]::placeholder {
+  color: #64748b;
+}
+
+/* ==========================================================
+   MAIN RISK FORM
+   ========================================================== */
+
+.risk-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: 100%;
+  padding: 8px 24px;
+  border: 1px solid #1e293b;
+  border-radius: 12px;
+  background: #0d121c;
+}
+
+.risk-form section {
+  padding: 25px 0;
+  border-bottom: 1px solid #1e293b;
+}
+
+.risk-form section:last-of-type {
+  border-bottom: none;
+}
+
+.risk-form section h2 {
+  margin: 0 0 8px;
+  color: #f8fafc;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+
+.risk-form section > p {
+  margin: 0 0 20px;
+  color: #94a3b8;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+/* ==========================================================
+   FORM GRID
+   ========================================================== */
+
+.risk-form__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px 24px;
+}
+
+.risk-form__grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  color: #cbd5e1;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.risk-form__grid input {
+  width: 100%;
+}
+
+/* ==========================================================
+   BOOLEAN SETTINGS / TOGGLES
+   ========================================================== */
+
+.risk-form__toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 28px;
+  margin-top: 22px;
+}
+
+.risk-form .risk-toggle {
+  display: inline-flex;
+  grid-template-columns: none;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.risk-form .risk-toggle input[type="checkbox"] {
+  flex: 0 0 17px;
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  accent-color: #34d399;
+  cursor: pointer;
+}
+
+.risk-form .risk-toggle input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+}
+
+/* ==========================================================
+   FORM FOOTER / SAVE BUTTON
+   ========================================================== */
+
+.risk-form__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 22px 0 18px;
+  color: #94a3b8;
+  font-size: 13px;
+}
+
+.risk-form__footer button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 43px;
+  padding: 11px 18px;
+  border: 1px solid #34d399;
+  border-radius: 8px;
+  background: #34d399;
+  color: #07130e;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 750;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    transform 0.2s ease,
+    opacity 0.2s ease;
+}
+
+.risk-form__footer button:hover:not(:disabled) {
+  border-color: #6ee7b7;
+  background: #6ee7b7;
+  transform: translateY(-1px);
+}
+
+.risk-form__footer button:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.risk-form__footer button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.risk-form__footer button svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* ==========================================================
+   EMPTY STATES AND ERRORS
+   ========================================================== */
+
+.risk-empty {
+  padding: 30px 24px;
+  border: 1px solid #1e293b;
+  border-radius: 12px;
+  background: #0d121c;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.risk-page .dashboard-error {
+  margin-bottom: 20px;
+  padding: 14px 18px;
+  border: 1px solid rgb(248 113 113 / 30%);
+  border-radius: 9px;
+  background: rgb(127 29 29 / 15%);
+  color: #fca5a5;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+/* ==========================================================
+   RESPONSIVE: TABLETS
+   ========================================================== */
+
+@media (max-width: 900px) {
+  .risk-page {
+    padding: 26px 22px;
+  }
+
+  .risk-form {
+    padding: 6px 20px;
+  }
+
+  .risk-form__grid {
+    gap: 18px;
+  }
+}
+
+/* ==========================================================
+   RESPONSIVE: MOBILE
+   ========================================================== */
+
+@media (max-width: 650px) {
+  .risk-page {
+    padding: 20px 14px;
+  }
+
+  .risk-page__header {
+    align-items: flex-start;
+    gap: 14px;
+    margin-bottom: 22px;
+  }
+
+  .risk-page__header > svg {
+    width: 32px;
+    height: 32px;
+  }
+
+  .risk-page__header h1 {
+    font-size: 25px;
+  }
+
+  .risk-page__header p {
+    font-size: 13px;
+  }
+
+  .risk-page__toolbar {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 15px;
+    padding: 16px;
+  }
+
+  .risk-page__toolbar > label {
+    width: 100%;
+  }
+
+  .risk-form {
+    padding: 4px 16px;
+  }
+
+  .risk-form section {
+    padding: 21px 0;
+  }
+
+  .risk-form section h2 {
+    font-size: 16px;
+  }
+
+  .risk-form__grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 17px;
+  }
+
+  .risk-form__toggles {
+    flex-direction: column;
+    gap: 15px;
+  }
+
+  .risk-form__footer {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 16px;
+    padding: 20px 0;
+  }
+
+  .risk-form__footer button {
+    width: 100%;
+  }
+}
+
+/* ==========================================================
+   RESPONSIVE: SMALL MOBILE
+   ========================================================== */
+
+@media (max-width: 380px) {
+  .risk-page {
+    padding: 16px 10px;
+  }
+
+  .risk-page__header h1 {
+    font-size: 22px;
+  }
+
+  .risk-form {
+    padding: 2px 13px;
+  }
+
+  .risk-form__footer button {
+    white-space: normal;
+  }
+}

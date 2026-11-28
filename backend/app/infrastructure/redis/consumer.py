@@ -444,16 +444,7 @@ class RedisStreamConsumer:
                     except RedisStreamNotFoundError:
                         await self.ensure_group()
 
-                    except RedisStreamError:
-                        logger.exception(
-                            "Redis pending-message recovery failed. "
-                            "stream=%s group=%s consumer=%s",
-                            self.stream_name,
-                            self.group_name,
-                            self.consumer_name,
-                        )
-
-                    self._last_recovery_monotonic = now
+                    self._last_recovery_monotonic = asyncio.get_running_loop().time()
 
                 # ------------------------------------------------------
                 # Consume new messages
@@ -498,6 +489,9 @@ class RedisStreamConsumer:
                     self.group_name,
                     self.consumer_name,
                 )
+
+                # Force pending-message recovery on the next retry.
+                self._last_recovery_monotonic = 0.0
 
                 await self._sleep_before_retry()
 

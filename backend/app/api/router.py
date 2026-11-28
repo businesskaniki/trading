@@ -21,6 +21,7 @@ from app.api.routes import (
     backtests,
     strategies,
     internal_bridge,
+    risk_profiles,
 )
 
 api_router = APIRouter()
@@ -45,3 +46,4 @@ api_router.include_router(strategies.router)
 api_router.include_router(engine.router)
 api_router.include_router(backtests.router)
 api_router.include_router(internal_bridge.router)
+api_router.include_router(risk_profiles.router)

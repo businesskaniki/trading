@@ -1,4 +1,3 @@
-
 """Reconcile AQE orders against authoritative broker order and deal history."""
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.broker.broker_manager import BrokerManager
+from app.broker.exceptions import MT5BridgeUnavailableError
 from app.core.constants import OrderStatus
 from app.database.session import SessionLocal
 from app.repositories.order_repository import OrderRepository
@@ -64,6 +64,7 @@ class OrderReconciliationService:
     DEFAULT_INTERVAL_SECONDS = 10.0
     HISTORY_BUFFER = timedelta(minutes=10)
     VOLUME_TOLERANCE = Decimal("0.00000001")
+    BRIDGE_WARNING_INTERVAL_SECONDS = 60.0
 
     def __init__(
         self,
@@ -88,6 +89,9 @@ class OrderReconciliationService:
 
         self._reconcile_lock = asyncio.Lock()
 
+        self._bridge_unavailable = False
+        self._last_bridge_warning_at: float | None = None
+
     # ==============================================================
     # STATE
     # ==============================================================
@@ -101,6 +105,62 @@ class OrderReconciliationService:
     def account_id(self) -> UUID | None:
         """Return the account currently being reconciled."""
         return self._account_id
+
+    # ==============================================================
+    # BRIDGE CONNECTIVITY
+    # ==============================================================
+
+    def _log_bridge_unavailable(
+        self,
+        exc: MT5BridgeUnavailableError,
+        *,
+        phase: str,
+    ) -> None:
+        """
+        Log bridge connectivity loss without repeatedly printing
+        full tracebacks.
+        """
+
+        now = asyncio.get_running_loop().time()
+
+        should_log = (
+            self._last_bridge_warning_at is None
+            or now - self._last_bridge_warning_at
+            >= self.BRIDGE_WARNING_INTERVAL_SECONDS
+        )
+
+        self._bridge_unavailable = True
+
+        if should_log:
+            logger.warning(
+                "MT5 Bridge unavailable. "
+                "Order reconciliation is waiting for connectivity. "
+                "account_id=%s phase=%s reason=%s retry_interval_seconds=%.1f",
+                self._account_id,
+                phase,
+                exc,
+                self._interval_seconds,
+            )
+
+            self._last_bridge_warning_at = now
+
+    def _mark_bridge_available(self) -> None:
+        """
+        Record that broker-history retrieval succeeded.
+
+        Recovery is only reported once, when transitioning out of a
+        previously detected outage.
+        """
+
+        if self._bridge_unavailable:
+            logger.info(
+                "MT5 Bridge connectivity restored. "
+                "Order reconciliation resumed. account_id=%s",
+                self._account_id,
+            )
+
+        self._bridge_unavailable = False
+        self._last_bridge_warning_at = None
 
     # ==============================================================
     # LIFECYCLE
@@ -138,6 +198,12 @@ class OrderReconciliationService:
         try:
             await self.reconcile_account(account_id)
 
+        except MT5BridgeUnavailableError as exc:
+            self._log_bridge_unavailable(
+                exc,
+                phase="startup",
+            )
+
         except Exception:
             self._account_id = None
 
@@ -155,8 +221,7 @@ class OrderReconciliationService:
         )
 
         logger.info(
-            "Order reconciliation loop started. "
-            "account_id=%s interval_seconds=%s",
+            "Order reconciliation loop started. " "account_id=%s interval_seconds=%s",
             account_id,
             self._interval_seconds,
         )
@@ -179,9 +244,7 @@ class OrderReconciliationService:
                 pass
 
             except Exception:
-                logger.exception(
-                    "Order reconciliation loop exited with an error."
-                )
+                logger.exception("Order reconciliation loop exited with an error.")
 
         logger.info(
             "Order reconciliation stopped. account_id=%s",
@@ -189,6 +252,9 @@ class OrderReconciliationService:
         )
 
         self._account_id = None
+
+        self._bridge_unavailable = False
+        self._last_bridge_warning_at = None
 
     # ==============================================================
     # BACKGROUND LOOP
@@ -206,6 +272,12 @@ class OrderReconciliationService:
 
             except asyncio.CancelledError:
                 raise
+
+            except MT5BridgeUnavailableError as exc:
+                self._log_bridge_unavailable(
+                    exc,
+                    phase="periodic",
+                )
 
             except Exception:
                 logger.exception(
@@ -283,6 +355,8 @@ class OrderReconciliationService:
                 )
 
                 active_response = await self._get_active_orders()
+
+                self._mark_bridge_available()
 
                 normalized_deals = self._deduplicate_deals(
                     [
@@ -460,10 +534,7 @@ class OrderReconciliationService:
                     if order_result == "ambiguous":
                         return "ambiguous"
 
-                    if (
-                        deal_result == "reconciled"
-                        or order_result == "reconciled"
-                    ):
+                    if deal_result == "reconciled" or order_result == "reconciled":
                         return "reconciled"
 
                     return "unchanged"
@@ -512,18 +583,13 @@ class OrderReconciliationService:
             None: attribution is ambiguous.
         """
 
-        known_order_id = (
-            broker_order_id
-            or self._optional_int(
-                getattr(order, "broker_order_id", None)
-            )
+        known_order_id = broker_order_id or self._optional_int(
+            getattr(order, "broker_order_id", None)
         )
 
         if known_order_id is not None:
             direct_matches = [
-                deal
-                for deal in deals
-                if self._deal_order_id(deal) == known_order_id
+                deal for deal in deals if self._deal_order_id(deal) == known_order_id
             ]
 
             if direct_matches:
@@ -536,11 +602,7 @@ class OrderReconciliationService:
             # another order's deals to this AQE order by heuristics.
             return []
 
-        candidates = [
-            deal
-            for deal in deals
-            if self._deal_matches_order(order, deal)
-        ]
+        candidates = [deal for deal in deals if self._deal_matches_order(order, deal)]
 
         if not candidates:
             return []
@@ -623,8 +685,7 @@ class OrderReconciliationService:
                 )
 
         logger.warning(
-            "Ambiguous deal match for AQE order. "
-            "order_id=%s candidate_groups=%d",
+            "Ambiguous deal match for AQE order. " "order_id=%s candidate_groups=%d",
             order.id,
             len(grouped),
         )
@@ -687,7 +748,7 @@ class OrderReconciliationService:
 
             executed_volume += deal_volume
 
-        if executed_volume > requested_volume:
+        if executed_volume > requested_volume + self.VOLUME_TOLERANCE:
             logger.error(
                 "Cumulative broker volume exceeds requested volume. "
                 "order_id=%s requested=%s executed=%s",
@@ -718,10 +779,7 @@ class OrderReconciliationService:
 
         broker_order_ids = {
             broker_order_id
-            for broker_order_id in (
-                self._deal_order_id(deal)
-                for deal in unique_deals
-            )
+            for broker_order_id in (self._deal_order_id(deal) for deal in unique_deals)
             if broker_order_id is not None
         }
 
@@ -735,9 +793,7 @@ class OrderReconciliationService:
             return "ambiguous"
 
         broker_order_id = (
-            next(iter(broker_order_ids))
-            if broker_order_ids
-            else broker_order_id_hint
+            next(iter(broker_order_ids)) if broker_order_ids else broker_order_id_hint
         )
 
         broker_position_ids = {
@@ -926,8 +982,7 @@ class OrderReconciliationService:
                 return [latest]
 
         logger.warning(
-            "Ambiguous broker-order match. "
-            "order_id=%s candidate_groups=%d",
+            "Ambiguous broker-order match. " "order_id=%s candidate_groups=%d",
             order.id,
             len(grouped),
         )
@@ -1040,10 +1095,7 @@ class OrderReconciliationService:
 
         await db.flush()
 
-        if (
-            previous_order_id != broker_order_id
-            or previous_status != order.status
-        ):
+        if previous_order_id != broker_order_id or previous_status != order.status:
             logger.info(
                 "Reconciled broker order state. "
                 "order_id=%s broker_order_id=%s state=%s aqe_status=%s",
@@ -1139,8 +1191,7 @@ class OrderReconciliationService:
 
                 if any(not isinstance(item, dict) for item in nested):
                     raise OrderReconciliationError(
-                        f"Broker history field {key!r} contains "
-                        "a non-object record."
+                        f"Broker history field {key!r} contains " "a non-object record."
                     )
 
                 return list(nested)
@@ -1910,7 +1961,7 @@ class OrderReconciliationService:
 
     # ==============================================================
     # SEMANTIC ORDER STATE
-    #==============================================================
+    # ==============================================================
 
     @staticmethod
     def _normalize_state(

@@ -1,9 +1,30 @@
-
 import MetaTrader5 as mt5
 from datetime import datetime
 
+from app.broker.errors import (
+    MT5ConnectionError,
+    is_mt5_connection_error,
+)
+
 
 class HistoryBroker:
+
+    @staticmethod
+    def _raise_history_error(operation: str) -> None:
+        """Raise the appropriate exception for a failed MT5 history request."""
+
+        error = mt5.last_error()
+
+        if is_mt5_connection_error(error):
+            raise MT5ConnectionError(
+                operation=operation,
+                mt5_error=error,
+            )
+
+        raise RuntimeError(
+            f"Failed to retrieve MT5 {operation}. "
+            f"MT5 error: {error}"
+        )
 
     # ==========================================================
     # ORDER HISTORY
@@ -17,10 +38,7 @@ class HistoryBroker:
         result = mt5.history_orders_get(start, end)
 
         if result is None:
-            raise RuntimeError(
-                "Failed to retrieve MT5 order history. "
-                f"MT5 error: {mt5.last_error()}"
-            )
+            HistoryBroker._raise_history_error("order history")
 
         return result
 
@@ -36,10 +54,7 @@ class HistoryBroker:
         result = mt5.history_deals_get(start, end)
 
         if result is None:
-            raise RuntimeError(
-                "Failed to retrieve MT5 deal history. "
-                f"MT5 error: {mt5.last_error()}"
-            )
+            HistoryBroker._raise_history_error("deal history")
 
         return result
 
@@ -58,9 +73,8 @@ class HistoryBroker:
         result = mt5.history_deals_get(position=position_id)
 
         if result is None:
-            raise RuntimeError(
-                "Failed to retrieve MT5 deals for position "
-                f"{position_id}. MT5 error: {mt5.last_error()}"
+            HistoryBroker._raise_history_error(
+                f"deals for position {position_id}"
             )
 
         return result

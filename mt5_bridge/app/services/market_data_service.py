@@ -13,6 +13,7 @@ from app.infrastructure.redis import redis_publisher
 from app.schemas.market_data import MarketTick
 from app.services.connection_service import connection_service
 from app.broker.market_data import MarketDataBroker
+from app.broker.errors import MT5ConnectionError
 
 
 TickHandler = Callable[
@@ -243,6 +244,10 @@ class MarketDataService:
         try:
             tick = self.broker.get_tick(symbol)
 
+        except MT5ConnectionError:
+            # Let the polling loop handle connection loss separately.
+            raise
+
         except Exception:
             logger.exception(
                 "MT5 broker tick retrieval failed for %s",
@@ -443,6 +448,22 @@ class MarketDataService:
 
                 except asyncio.CancelledError:
                     raise
+
+                except MT5ConnectionError as exc:
+                    if not connection_warning_logged:
+                        logger.warning(
+                            "MT5 connection lost during market-data polling. "
+                            "Waiting for automatic recovery. "
+                            "symbol=%s operation=%s error=%r",
+                            symbol,
+                            exc.operation,
+                            exc.mt5_error,
+                        )
+                        connection_warning_logged = True
+
+                    # Stop processing the remaining symbols.
+                    # ConnectionService owns reconnection.
+                    break
 
                 except Exception:
                     logger.exception(

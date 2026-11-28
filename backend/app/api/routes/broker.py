@@ -13,7 +13,6 @@ from app.services.mt5_bridge_service import (
 )
 from app.services.trading_account_service import TradingAccountService
 
-
 router = APIRouter(
     prefix="/broker",
     tags=["broker"],
@@ -95,6 +94,12 @@ async def get_broker_account(
 
     except MT5BridgeError as exc:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "MT5 bridge is temporarily unavailable. "
+                "Check internet connectivity and try again shortly."
+            ),
+            headers={
+                "Retry-After": "10",
+            },
         ) from exc

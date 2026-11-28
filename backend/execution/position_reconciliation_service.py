@@ -139,10 +139,10 @@ class PositionReconciliationService:
 
     async def start(self) -> None:
         """
-        Perform an immediate synchronization and start the background loop.
+        Perform an initial synchronization and start the background loop.
 
-        The broker is expected to already be connected. The initial
-        synchronization must succeed before this service starts its loop.
+        If the MT5 Bridge is temporarily unavailable, start the loop
+        anyway so position synchronization can recover automatically.
         """
         if self._running:
             return
@@ -153,6 +153,9 @@ class PositionReconciliationService:
             self._interval_seconds,
         )
 
+        initial_sync_succeeded = False
+        result = None
+
         try:
             result = await self._reconcile_once()
 
@@ -160,15 +163,12 @@ class PositionReconciliationService:
             self._bridge_offline = True
 
             logger.warning(
-                "Cannot complete initial position reconciliation because "
-                "MT5 Bridge is offline or unreachable. Position "
-                "reconciliation has not started. account_id=%s",
+                "MT5 Bridge is offline or unreachable during initial "
+                "position reconciliation. Starting the reconciliation "
+                "loop anyway so it can recover automatically. "
+                "account_id=%s",
                 self._account_id,
             )
-
-            # Preserve this specific exception so the API layer can return
-            # its normal MT5 Bridge unavailable response (HTTP 503).
-            raise
 
         except Exception as exc:
             logger.exception(
@@ -181,19 +181,23 @@ class PositionReconciliationService:
                 f"{self._account_id}: {exc}"
             ) from exc
 
-        if self._bridge_offline:
-            logger.info(
-                "MT5 Bridge connection restored. Initial position "
-                "reconciliation succeeded. account_id=%s",
-                self._account_id,
-            )
+        else:
+            initial_sync_succeeded = True
 
-            self._bridge_offline = False
+        if initial_sync_succeeded:
+            if self._bridge_offline:
+                logger.info(
+                    "MT5 Bridge connection restored. Initial position "
+                    "reconciliation succeeded. account_id=%s",
+                    self._account_id,
+                )
 
-        # Record the successful initial synchronization.
-        # This timestamp is only updated after _reconcile_once succeeds.
-        self._last_result = result
-        self._last_successful_at = datetime.now(timezone.utc)
+                self._bridge_offline = False
+
+            # Record the successful initial synchronization.
+            # This timestamp is only updated after _reconcile_once succeeds.
+            self._last_result = result
+            self._last_successful_at = datetime.now(timezone.utc)
 
         self._running = True
 
@@ -202,13 +206,22 @@ class PositionReconciliationService:
             name=f"aqe-position-reconciliation-{self._account_id}",
         )
 
-        logger.info(
-            "Position reconciliation started. account_id=%s result=%s "
-            "last_successful_at=%s",
-            self._account_id,
-            result,
-            self._last_successful_at.isoformat(),
-        )
+        if initial_sync_succeeded:
+            logger.info(
+                "Position reconciliation started. account_id=%s result=%s "
+                "last_successful_at=%s",
+                self._account_id,
+                result,
+                self._last_successful_at.isoformat(),
+            )
+
+        else:
+            logger.info(
+                "Position reconciliation loop started without an initial "
+                "synchronization because the MT5 Bridge was unavailable. "
+                "account_id=%s",
+                self._account_id,
+            )
 
     async def stop(self) -> None:
         """Stop the background reconciliation loop."""

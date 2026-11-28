@@ -8,6 +8,7 @@ import MetaTrader5 as mt5
 
 from app.broker.mt5_lock import mt5_synchronized
 from app.core.logging import logger
+from app.broker.errors import MT5ConnectionError
 
 
 class MarketDataBroker:
@@ -79,34 +80,68 @@ class MarketDataBroker:
 
         return any(indicator in message for indicator in indicators)
 
-    @staticmethod
-    def _terminal_ready() -> bool:
+    @classmethod
+    def _raise_if_connection_error(
+        cls,
+        operation: str,
+        error: Any = None,
+    ) -> None:
+        """Propagate MT5 IPC failures to the API exception handler."""
+
+        if error is None:
+            error = cls._last_error()
+
+        if cls._is_connection_error(error):
+            raise MT5ConnectionError(
+                operation=operation,
+                mt5_error=error,
+            )
+
+    @classmethod
+    def _terminal_ready(cls) -> bool:
         """
         Check whether the MT5 terminal is available and connected.
 
-        This method does not perform reconnection. Calls made from
-        get_tick() and get_candles() already hold the shared MT5 lock.
+        Connection failures propagate to the API layer.
+        No reconnection is performed here.
         """
+
         try:
             terminal = mt5.terminal_info()
 
             if terminal is None:
-                logger.error(
-                    "MT5 terminal information is unavailable | " "last_error=%s",
-                    MarketDataBroker._last_error(),
+                error = cls._last_error()
+
+                raise MT5ConnectionError(
+                    operation="terminal readiness check",
+                    mt5_error=error,
                 )
-                return False
 
             if not bool(getattr(terminal, "connected", False)):
-                logger.warning(
-                    "MT5 terminal is not connected to the broker | " "last_error=%s",
-                    MarketDataBroker._last_error(),
+                error = cls._last_error()
+
+                raise MT5ConnectionError(
+                    operation="terminal connection check",
+                    mt5_error=(
+                        error
+                        if cls._is_connection_error(error)
+                        else "MT5 terminal reports connected=False"
+                    ),
                 )
-                return False
 
             return True
 
+        except MT5ConnectionError:
+            raise
+
         except Exception:
+            error = cls._last_error()
+
+            cls._raise_if_connection_error(
+                "terminal readiness check",
+                error,
+            )
+
             logger.exception("Failed to inspect MT5 terminal readiness.")
             return False
 
@@ -125,6 +160,8 @@ class MarketDataBroker:
             info = mt5.symbol_info(symbol)
 
         except Exception:
+            MarketDataBroker._raise_if_connection_error(f"symbol lookup for {symbol}")
+
             logger.exception(
                 "MT5 symbol lookup raised an exception | " "symbol=%s | last_error=%s",
                 symbol,
@@ -133,10 +170,17 @@ class MarketDataBroker:
             return False
 
         if info is None:
+            error = MarketDataBroker._last_error()
+
+            MarketDataBroker._raise_if_connection_error(
+                f"symbol lookup for {symbol}",
+                error,
+            )
+
             logger.warning(
-                "MT5 symbol lookup failed | " "symbol=%s | last_error=%s",
+                "MT5 symbol lookup failed | symbol=%s | last_error=%s",
                 symbol,
-                MarketDataBroker._last_error(),
+                error,
             )
             return False
 
@@ -551,6 +595,10 @@ class MarketDataBroker:
         remains held.
         """
         if tick is None:
+            MarketDataBroker._raise_if_connection_error(
+                f"tick retrieval for {symbol}"
+            )
+
             logger.warning(
                 "MT5 returned no tick | symbol=%s | last_error=%s",
                 symbol,
@@ -667,8 +715,13 @@ class MarketDataBroker:
             tick = mt5.symbol_info_tick(symbol)
 
         except Exception:
+            MarketDataBroker._raise_if_connection_error(
+                f"tick retrieval for {symbol}"
+            )
+
             logger.exception(
-                "MT5 tick retrieval raised an exception | " "symbol=%s | last_error=%s",
+                "MT5 tick retrieval raised an exception | "
+                "symbol=%s | last_error=%s",
                 symbol,
                 MarketDataBroker._last_error(),
             )
@@ -766,6 +819,9 @@ class MarketDataBroker:
             return None
 
         if symbol_info is None:
+            MarketDataBroker._raise_if_connection_error(
+                f"symbol information retrieval for {symbol}"
+            )
             logger.error(
                 "MT5 symbol information unavailable | " "symbol=%s | last_error=%s",
                 symbol,
@@ -849,6 +905,10 @@ class MarketDataBroker:
                 )
 
             except Exception:
+                MarketDataBroker._raise_if_connection_error(
+                    f"historical candle retrieval for {symbol}"
+                )
+
                 logger.exception(
                     "MT5 copy_rates_range raised an exception | "
                     "symbol=%s | timeframe=%s | start=%s | end=%s | "
@@ -863,7 +923,11 @@ class MarketDataBroker:
 
             # Capture the error immediately after the original MT5 call.
             last_error = MarketDataBroker._last_error()
-
+            if rates is None:
+                MarketDataBroker._raise_if_connection_error(
+                    f"historical candle retrieval for {symbol}",
+                    last_error,
+                )
             # -----------------------------------------------------
             # TEMPORARY DIAGNOSTIC ONLY
             #
@@ -1145,6 +1209,10 @@ class MarketDataBroker:
             )
 
         except Exception:
+            MarketDataBroker._raise_if_connection_error(
+                f"latest candle retrieval for {symbol}"
+            )
+
             logger.exception(
                 "MT5 copy_rates_from_pos raised an exception | "
                 "symbol=%s | timeframe=%s | count=%s | "
@@ -1159,6 +1227,10 @@ class MarketDataBroker:
         last_error = MarketDataBroker._last_error()
 
         if rates is None:
+            MarketDataBroker._raise_if_connection_error(
+                f"latest candle retrieval for {symbol}",
+                last_error,
+            )
             if MarketDataBroker._is_connection_error(last_error):
                 logger.error(
                     "Latest candle retrieval failed due to an MT5 "

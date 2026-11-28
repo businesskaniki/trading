@@ -14,3 +14,4 @@ from .account_symbol import AccountSymbol
 from .market_candle import MarketCandle
 from .historical_candle import HistoricalCandle
 from .backtest_job import BacktestJob
+from .risk_profile import RiskProfile

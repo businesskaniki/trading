@@ -50,6 +50,8 @@ from app.services.symbol_sync_service import SymbolSyncService
 from app.services.trade_service import TradeService
 from app.services.trading_account_service import TradingAccountService
 from app.services.user_service import UserService
+from app.repositories.risk_profile_repository import RiskProfileRepository
+from app.services.risk_profile_service import RiskProfileService
 
 # ==========================================================
 # DATABASE
@@ -356,6 +358,12 @@ def get_performance_service(
 # ==========================================================
 # RISK SNAPSHOT SERVICE
 # ==========================================================
+
+
+def get_risk_profile_service(
+    db: AsyncSession = Depends(get_db),
+) -> RiskProfileService:
+    return RiskProfileService(RiskProfileRepository(db))
 
 
 def get_risk_snapshot_service(

@@ -642,13 +642,6 @@ class MarketDataConsumer:
             raise
 
         except Exception as exc:
-            logger.exception(
-                "Failed to process market-data Redis message. "
-                "stream=%s message_id=%s",
-                stream_name,
-                message_id,
-            )
-
             self._last_error = str(exc)
             self._last_error_at = datetime.now(timezone.utc)
 

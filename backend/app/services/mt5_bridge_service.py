@@ -465,9 +465,7 @@ class MT5BridgeService:
 
         All bridge communication passes through this method so that
         timeout, connection, HTTP, and response parsing errors are
-        handled consistently - and so the bridge key is guaranteed to
-        be attached to every single request without each call site
-        needing to remember to add it.
+        handled consistently.
         """
 
         url = f"{self.bridge_url}{path}"
@@ -485,14 +483,22 @@ class MT5BridgeService:
                     **kwargs,
                 )
 
-        except httpx.TimeoutException as exc:
-            raise MT5BridgeError("MT5 bridge request timed out.") from exc
+        except httpx.TimeoutException:
+            raise MT5BridgeError(
+                "MT5 bridge request timed out. Check internet connectivity."
+            ) from None
 
-        except httpx.ConnectError as exc:
-            raise MT5BridgeError("Unable to connect to the MT5 bridge.") from exc
+        except httpx.ConnectError:
+            raise MT5BridgeError("MT5 bridge is temporarily unreachable.") from None
 
-        except httpx.RequestError as exc:
-            raise MT5BridgeError("MT5 bridge request failed.") from exc
+        except httpx.RequestError:
+            raise MT5BridgeError(
+                "MT5 bridge request failed due to a network error."
+            ) from None
+
+        # ----------------------------------------------------------
+        # RESPONSE
+        # ----------------------------------------------------------
 
         try:
             response_data = response.json()
@@ -502,12 +508,22 @@ class MT5BridgeService:
                 "detail": response.text,
             }
 
+        # ----------------------------------------------------------
+        # HTTP ERRORS
+        # ----------------------------------------------------------
+
         if response.is_error:
+
+            status_code = response.status_code
+
+            if status_code in (408, 502, 503, 504):
+                raise MT5BridgeError(
+                    f"MT5 bridge is temporarily unavailable " f"(HTTP {status_code})."
+                )
+
             detail = self._extract_error_detail(response_data)
 
-            raise MT5BridgeError(
-                f"MT5 bridge returned HTTP " f"{response.status_code}: {detail}"
-            )
+            raise MT5BridgeError(f"MT5 bridge returned HTTP {status_code}: {detail}")
 
         return response_data
 

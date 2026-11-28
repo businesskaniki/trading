@@ -48,6 +48,9 @@ from .runtime_account import (
 )
 from .signal_pipeline import SignalRiskExecutionPipeline
 
+from app.repositories.risk_profile_repository import RiskProfileRepository
+from app.services.risk_profile_service import RiskProfileService
+
 logger = logging.getLogger(__name__)
 
 
@@ -355,6 +358,8 @@ class ExecutionRuntimeFactory:
         # broker, not from a fixed formula rate.
         # --------------------------------------------------------------
 
+        
+        
         async def resolve_account_id(
             signal: TradingSignal,
         ) -> UUID:
@@ -375,12 +380,36 @@ class ExecutionRuntimeFactory:
 
             return resolved_account_id
 
+        async def load_account_risk_config(
+            account_id: UUID,
+            _signal: TradingSignal,
+        ):
+            """
+            Load account-specific risk settings for each risk evaluation.
+
+            A fresh AsyncSession is used for every invocation because
+            multiple signals may be evaluated concurrently.
+            """
+
+            async with self.session_factory() as session:
+                service = RiskProfileService(
+                    RiskProfileRepository(session)
+                )
+
+                return await service.get_risk_config(account_id)
+        
+        
         live_context_factory = LiveContextFactory(
             session_factory=self.session_factory,
             broker_manager=broker_manager,
             account_id_resolver=resolve_account_id,
             position_reconciliation_service=position_reconciliation_service,
-            margin_rate=(None if callable(margin_provider) else self.paper_margin_rate),
+            risk_config_provider=load_account_risk_config,
+            margin_rate=(
+                None
+                if callable(margin_provider)
+                else self.paper_margin_rate
+            ),
         )
 
         risk_context_provider = live_context_factory.create()

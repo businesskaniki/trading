@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Awaitable
 
 from app.broker.base import BrokerAdapter
+
 from app.broker.exceptions import (
     BrokerConnectionError,
     BrokerDataError,
     BrokerOrderError,
     BrokerPositionError,
     BrokerSymbolError,
-    MT5BridgeUnavailableError
+    MT5BridgeUnavailableError,
 )
+
 from app.schemas.execution import (
     ExecutionOrder,
     ExecutionResult,
@@ -29,7 +31,8 @@ class BrokerManager:
         - expose a stable broker interface;
         - delegate broker operations to the configured adapter;
         - normalize unexpected adapter failures into AQE broker
-          exceptions.
+          exceptions;
+        - preserve temporary MT5 connectivity failures.
 
     BrokerManager does NOT:
         - contain MT5-specific logic;
@@ -41,8 +44,12 @@ class BrokerManager:
         - manage strategies;
         - decide whether an order is permitted.
 
-    Concrete broker behavior remains inside BrokerAdapter
-    implementations.
+    Important:
+        MT5BridgeUnavailableError is always propagated unchanged.
+
+        Order submission is never automatically retried here because
+        a timeout does not establish whether the broker received the
+        order.
     """
 
     def __init__(
@@ -52,6 +59,40 @@ class BrokerManager:
         self.adapter = adapter
 
     # ==================================================================
+    # COMMON BROKER DELEGATION
+    # ==================================================================
+
+    async def _delegate(
+        self,
+        operation: Awaitable[Any],
+        *,
+        passthrough: tuple[type[Exception], ...],
+        error_type: type[Exception],
+        failure_message: str,
+    ) -> Any:
+        """
+        Execute a broker operation and normalize its failures.
+
+        Temporary bridge failures are never converted into generic
+        broker errors. This allows downstream services to recognize
+        connectivity loss and handle it appropriately.
+        """
+
+        try:
+            return await operation
+
+        except MT5BridgeUnavailableError:
+            raise
+
+        except passthrough:
+            raise
+
+        except Exception as exc:
+            raise error_type(
+                f"{failure_message}: {exc}",
+            ) from exc
+
+    # ==================================================================
     # CONNECTION
     # ==================================================================
 
@@ -59,144 +100,93 @@ class BrokerManager:
         self,
         credentials: dict[str, Any] | None = None,
     ) -> Any:
-        """
-        Connect to the configured broker.
 
-        Credentials are passed through to the selected adapter.
-        """
-
-        try:
-            return await self.adapter.connect(credentials)
-
-        except BrokerConnectionError:
-            raise
-
-        except Exception as exc:
-            raise BrokerConnectionError(
-                f"Failed to connect to broker: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.connect(credentials),
+            passthrough=(BrokerConnectionError,),
+            error_type=BrokerConnectionError,
+            failure_message="Failed to connect to broker",
+        )
 
     async def disconnect(self) -> Any:
-        """
-        Disconnect from the configured broker.
-        """
 
-        try:
-            return await self.adapter.disconnect()
-
-        except BrokerConnectionError:
-            raise
-
-        except Exception as exc:
-            raise BrokerConnectionError(
-                f"Failed to disconnect from broker: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.disconnect(),
+            passthrough=(BrokerConnectionError,),
+            error_type=BrokerConnectionError,
+            failure_message="Failed to disconnect from broker",
+        )
 
     async def connection_status(self) -> Any:
-        """
-        Return the current broker connection status.
-        """
 
-        try:
-            return await self.adapter.connection_status()
-
-        except BrokerConnectionError:
-            raise
-
-        except Exception as exc:
-            raise BrokerConnectionError(
-                f"Failed to retrieve broker connection status: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.connection_status(),
+            passthrough=(BrokerConnectionError,),
+            error_type=BrokerConnectionError,
+            failure_message="Failed to retrieve broker connection status",
+        )
 
     # ==================================================================
     # ACCOUNT
     # ==================================================================
 
     async def get_account(self) -> Any:
-        """
-        Retrieve broker account information.
-        """
 
-        try:
-            return await self.adapter.get_account()
-
-        except BrokerDataError:
-            raise
-
-        except BrokerConnectionError:
-            raise
-
-        except Exception as exc:
-            raise BrokerDataError(
-                f"Failed to retrieve broker account: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_account(),
+            passthrough=(
+                BrokerDataError,
+                BrokerConnectionError,
+            ),
+            error_type=BrokerDataError,
+            failure_message="Failed to retrieve broker account",
+        )
 
     # ==================================================================
     # SYMBOLS / MARKET DATA
     # ==================================================================
 
     async def get_symbols(self) -> Any:
-        """
-        Retrieve all available broker symbols.
-        """
 
-        try:
-            return await self.adapter.get_symbols()
-
-        except BrokerSymbolError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerSymbolError(
-                f"Failed to retrieve broker symbols: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_symbols(),
+            passthrough=(
+                BrokerSymbolError,
+                BrokerDataError,
+            ),
+            error_type=BrokerSymbolError,
+            failure_message="Failed to retrieve broker symbols",
+        )
 
     async def get_symbol(
         self,
         symbol: str,
     ) -> Any:
-        """
-        Retrieve information for a specific broker symbol.
-        """
 
-        try:
-            return await self.adapter.get_symbol(symbol)
-
-        except BrokerSymbolError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerSymbolError(
-                f"Failed to retrieve symbol '{symbol}': {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_symbol(symbol),
+            passthrough=(
+                BrokerSymbolError,
+                BrokerDataError,
+            ),
+            error_type=BrokerSymbolError,
+            failure_message=f"Failed to retrieve symbol '{symbol}'",
+        )
 
     async def get_tick(
         self,
         symbol: str,
     ) -> Any:
-        """
-        Retrieve the current market tick for a symbol.
-        """
 
-        try:
-            return await self.adapter.get_tick(symbol)
-
-        except BrokerSymbolError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerDataError(
-                f"Failed to retrieve tick for '{symbol}': {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_tick(symbol),
+            passthrough=(
+                BrokerSymbolError,
+                BrokerDataError,
+            ),
+            error_type=BrokerDataError,
+            failure_message=f"Failed to retrieve tick for '{symbol}'",
+        )
 
     async def get_candles(
         self,
@@ -204,149 +194,97 @@ class BrokerManager:
         timeframe: str = "M15",
         count: int = 200,
     ) -> Any:
-        """
-        Retrieve recent OHLC candles for a symbol.
 
-        Market-data retrieval is deliberately separate from broker
-        trading history.
-        """
-
-        try:
-            return await self.adapter.get_candles(
+        return await self._delegate(
+            self.adapter.get_candles(
                 symbol,
                 timeframe=timeframe,
                 count=count,
-            )
-
-        except BrokerSymbolError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerDataError(
-                f"Failed to retrieve candles for '{symbol}': {exc}",
-            ) from exc
+            ),
+            passthrough=(
+                BrokerSymbolError,
+                BrokerDataError,
+            ),
+            error_type=BrokerDataError,
+            failure_message=f"Failed to retrieve candles for '{symbol}'",
+        )
 
     # ==================================================================
     # ORDERS
     # ==================================================================
 
     async def get_orders(self) -> Any:
-        """
-        Retrieve currently active/pending broker orders.
-        """
 
-        try:
-            return await self.adapter.get_orders()
-
-        except BrokerOrderError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerOrderError(
-                f"Failed to retrieve broker orders: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_orders(),
+            passthrough=(
+                BrokerOrderError,
+                BrokerDataError,
+            ),
+            error_type=BrokerOrderError,
+            failure_message="Failed to retrieve broker orders",
+        )
 
     async def place_order(
         self,
         order: ExecutionOrder,
     ) -> ExecutionResult:
         """
-        Submit a normalized AQE execution order to the configured
-        broker.
+        Submit an execution order.
 
-        ExecutionOrder is broker-agnostic.
-
-        The selected BrokerAdapter is responsible for translating
-        the order into its native broker representation and returning
-        an ExecutionResult.
+        A connectivity timeout is propagated unchanged. This method
+        never retries an order whose broker outcome may be unknown.
         """
 
-        try:
-            return await self.adapter.place_order(order)
-
-        except BrokerOrderError:
-            raise
-
-        except Exception as exc:
-            raise BrokerOrderError(
-                f"Failed to place order: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.place_order(order),
+            passthrough=(BrokerOrderError,),
+            error_type=BrokerOrderError,
+            failure_message="Failed to place order",
+        )
 
     async def create_pending_order(
         self,
         order: ExecutionOrder,
     ) -> ExecutionResult:
-        """
-        Submit a pending order directly to the configured broker.
 
-        The normal ExecutionEngine path should generally use
-        place_order(), allowing the adapter to dispatch based on
-        ExecutionOrder.order_type.
-        """
-
-        try:
-            return await self.adapter.create_pending_order(order)
-
-        except BrokerOrderError:
-            raise
-
-        except Exception as exc:
-            raise BrokerOrderError(
-                f"Failed to create pending order: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.create_pending_order(order),
+            passthrough=(BrokerOrderError,),
+            error_type=BrokerOrderError,
+            failure_message="Failed to create pending order",
+        )
 
     # ==================================================================
     # POSITIONS
     # ==================================================================
 
     async def get_positions(self) -> Any:
-        """
-        Retrieve all open broker positions.
-        """
-        try:
-            return await self.adapter.get_positions()
 
-        except MT5BridgeUnavailableError:
-            raise
-
-        except BrokerPositionError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerPositionError(
-                f"Failed to retrieve positions: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_positions(),
+            passthrough=(
+                BrokerPositionError,
+                BrokerDataError,
+            ),
+            error_type=BrokerPositionError,
+            failure_message="Failed to retrieve positions",
+        )
 
     async def get_position(
         self,
         position_id: int,
     ) -> Any:
-        """
-        Retrieve a single open broker position.
-        """
 
-        try:
-            return await self.adapter.get_position(position_id)
-
-        except BrokerPositionError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerPositionError(
-                f"Failed to retrieve position {position_id}: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_position(position_id),
+            passthrough=(
+                BrokerPositionError,
+                BrokerDataError,
+            ),
+            error_type=BrokerPositionError,
+            failure_message=f"Failed to retrieve position {position_id}",
+        )
 
     async def modify_position(
         self,
@@ -354,43 +292,29 @@ class BrokerManager:
         sl: float | None = None,
         tp: float | None = None,
     ) -> Any:
-        """
-        Modify the SL/TP of an existing broker position.
-        """
 
-        try:
-            return await self.adapter.modify_position(
+        return await self._delegate(
+            self.adapter.modify_position(
                 position_id=position_id,
                 sl=sl,
                 tp=tp,
-            )
-
-        except BrokerPositionError:
-            raise
-
-        except Exception as exc:
-            raise BrokerPositionError(
-                f"Failed to modify position {position_id}: {exc}",
-            ) from exc
+            ),
+            passthrough=(BrokerPositionError,),
+            error_type=BrokerPositionError,
+            failure_message=f"Failed to modify position {position_id}",
+        )
 
     async def close_position(
         self,
         position_id: int,
     ) -> Any:
-        """
-        Close an existing broker position.
-        """
 
-        try:
-            return await self.adapter.close_position(position_id)
-
-        except BrokerPositionError:
-            raise
-
-        except Exception as exc:
-            raise BrokerPositionError(
-                f"Failed to close position {position_id}: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.close_position(position_id),
+            passthrough=(BrokerPositionError,),
+            error_type=BrokerPositionError,
+            failure_message=f"Failed to close position {position_id}",
+        )
 
     # ==================================================================
     # HISTORY
@@ -401,73 +325,50 @@ class BrokerManager:
         start: datetime,
         end: datetime,
     ) -> Any:
-        """
-        Retrieve historical broker orders.
-        """
 
-        try:
-            return await self.adapter.get_order_history(
+        return await self._delegate(
+            self.adapter.get_order_history(
                 start=start,
                 end=end,
-            )
-
-        except BrokerOrderError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerDataError(
-                f"Failed to retrieve order history: {exc}",
-            ) from exc
+            ),
+            passthrough=(
+                BrokerOrderError,
+                BrokerDataError,
+            ),
+            error_type=BrokerDataError,
+            failure_message="Failed to retrieve order history",
+        )
 
     async def get_deal_history(
         self,
         start: datetime,
         end: datetime,
     ) -> Any:
-        """
-        Retrieve historical broker deals.
-        """
 
-        try:
-            return await self.adapter.get_deal_history(
+        return await self._delegate(
+            self.adapter.get_deal_history(
                 start=start,
                 end=end,
-            )
-
-        except BrokerOrderError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerDataError(
-                f"Failed to retrieve broker deals: {exc}",
-            ) from exc
+            ),
+            passthrough=(
+                BrokerOrderError,
+                BrokerDataError,
+            ),
+            error_type=BrokerDataError,
+            failure_message="Failed to retrieve broker deals",
+        )
 
     async def get_deals_by_position(
         self,
         position_id: int,
     ) -> Any:
-        """
-        Retrieve broker deals associated with a position.
-        """
 
-        try:
-            return await self.adapter.get_deals_by_position(
-                position_id,
-            )
-
-        except BrokerOrderError:
-            raise
-
-        except BrokerDataError:
-            raise
-
-        except Exception as exc:
-            raise BrokerDataError(
-                f"Failed to retrieve deals for position " f"{position_id}: {exc}",
-            ) from exc
+        return await self._delegate(
+            self.adapter.get_deals_by_position(position_id),
+            passthrough=(
+                BrokerOrderError,
+                BrokerDataError,
+            ),
+            error_type=BrokerDataError,
+            failure_message=f"Failed to retrieve deals for position {position_id}",
+        )

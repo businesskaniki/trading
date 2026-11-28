@@ -5,6 +5,7 @@ from typing import Any
 
 import MetaTrader5 as mt5
 
+from app.broker.errors import is_mt5_connection_error
 from app.broker.mt5_lock import mt5_synchronized
 from app.core.logging import logger
 
@@ -83,9 +84,24 @@ class MT5Client:
             account = mt5.account_info()
 
         except Exception:
-            logger.exception(
-                "Failed to inspect the existing MT5 session."
-            )
+            try:
+                error = mt5.last_error()
+            except Exception:
+                error = None
+
+            if is_mt5_connection_error(error):
+                logger.warning(
+                    "Existing MT5 session is temporarily unavailable. "
+                    "login=%s server=%s IPC error=%s",
+                    login,
+                    server,
+                    error,
+                )
+            else:
+                logger.exception(
+                    "Failed to inspect the existing MT5 session."
+                )
+
             return False, False
 
         if terminal is None:
@@ -213,7 +229,18 @@ class MT5Client:
                     message,
                     clear_identity=True,
                 )
-                logger.error("%s", message)
+
+                if is_mt5_connection_error(error):
+                    logger.warning(
+                        "MT5 initialization temporarily unavailable. "
+                        "login=%s server=%s error=%s",
+                        login,
+                        server,
+                        error,
+                    )
+                else:
+                    logger.error("%s", message)
+
                 return False
 
             # Verify both terminal availability and account identity.
@@ -227,7 +254,15 @@ class MT5Client:
                     f"information is unavailable: {error}"
                 )
 
-                logger.error("%s", message)
+                if is_mt5_connection_error(error):
+                    logger.warning(
+                        "MT5 initialization verification interrupted "
+                        "by an IPC failure. error=%s",
+                        error,
+                    )
+                else:
+                    logger.error("%s", message)
+
                 self._shutdown_terminal()
 
                 self._set_disconnected(
@@ -268,6 +303,7 @@ class MT5Client:
                 )
 
                 self._set_disconnected(message)
+
                 logger.warning("%s", message)
 
                 # The ConnectionService retains the credentials and
@@ -291,8 +327,29 @@ class MT5Client:
             return False
 
         except Exception as exc:
-            message = f"Unexpected MT5 connection error: {exc}"
-            logger.exception("Unexpected MT5 connection error.")
+            try:
+                error = mt5.last_error()
+            except Exception:
+                error = None
+
+            if is_mt5_connection_error(error):
+                message = (
+                    f"MT5 connection interrupted by IPC failure: {error}"
+                )
+
+                logger.warning(
+                    "MT5 connection interrupted by IPC failure. "
+                    "login=%s server=%s error=%s",
+                    login,
+                    server,
+                    error,
+                )
+            else:
+                message = f"Unexpected MT5 connection error: {exc}"
+
+                logger.exception(
+                    "Unexpected MT5 connection error."
+                )
 
             self._shutdown_terminal()
             self._set_disconnected(
@@ -376,10 +433,32 @@ class MT5Client:
             return True
 
         except Exception as exc:
-            self._set_disconnected(
-                f"MT5 connection health check failed: {exc}"
-            )
-            logger.exception("MT5 connection health check failed.")
+            try:
+                error = mt5.last_error()
+            except Exception:
+                error = None
+
+            if is_mt5_connection_error(error):
+                message = (
+                    f"MT5 connection health check failed due to IPC "
+                    f"failure: {error}"
+                )
+
+                logger.warning(
+                    "MT5 connection health check detected an IPC failure. "
+                    "error=%s",
+                    error,
+                )
+            else:
+                message = (
+                    f"MT5 connection health check failed: {exc}"
+                )
+
+                logger.exception(
+                    "MT5 connection health check failed."
+                )
+
+            self._set_disconnected(message)
             return False
 
     # =========================================================

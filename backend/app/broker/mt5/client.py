@@ -3,27 +3,31 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
+
 from app.broker.exceptions import MT5BridgeUnavailableError
 
 
 class MT5Client:
     """
-    Lightweight HTTP client for the AQE MT5 Bridge.
+    HTTP client for the AQE MT5 Bridge.
 
     Responsibilities:
         - communicate with the MT5 Bridge;
-        - attach the bridge authentication token;
+        - attach bridge authentication;
         - serialize request payloads;
         - deserialize JSON responses;
-        - surface HTTP/network failures to the MT5 adapter.
+        - classify temporary connectivity failures.
 
-    This client deliberately contains no:
-        - MT5 trading logic;
-        - order mapping;
-        - risk logic;
-        - execution logic;
-        - database logic;
-        - strategy logic.
+    This client does not:
+        - execute trading logic;
+        - retry order submissions;
+        - manage reconciliation;
+        - implement risk management;
+        - access the database.
+
+    Important:
+        Requests are never automatically retried here.
+        A timed-out order submission may already have reached MT5.
     """
 
     def __init__(
@@ -35,24 +39,22 @@ class MT5Client:
         bridge_url = bridge_url.strip().rstrip("/")
 
         if not bridge_url:
-            raise ValueError(
-                "MT5 bridge URL cannot be empty.",
-            )
+            raise ValueError("MT5 bridge URL cannot be empty.")
 
         if timeout <= 0:
-            raise ValueError(
-                "MT5 bridge timeout must be greater than zero.",
-            )
+            raise ValueError("MT5 bridge timeout must be greater than zero.")
 
         self.bridge_url = bridge_url
+
         self.headers = {
             "X-Bridge-Token": bridge_token,
         }
+
         self.timeout = timeout
 
-    # ==================================================================
-    # INTERNAL REQUEST HELPER
-    # ==================================================================
+    # ==============================================================
+    # INTERNAL REQUEST
+    # ==============================================================
 
     async def _request(
         self,
@@ -62,20 +64,11 @@ class MT5Client:
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
     ) -> Any:
-        """
-        Execute an HTTP request against the MT5 Bridge.
-
-        HTTP errors, connection failures, timeouts, and invalid JSON are
-        surfaced as RuntimeError so the MT5Adapter can translate them
-        into the appropriate broker-layer exception.
-        """
 
         endpoint = str(endpoint).strip()
 
         if not endpoint:
-            raise RuntimeError(
-                "MT5 Bridge endpoint cannot be empty.",
-            )
+            raise ValueError("MT5 Bridge endpoint cannot be empty.")
 
         if not endpoint.startswith("/"):
             endpoint = f"/{endpoint}"
@@ -86,6 +79,7 @@ class MT5Client:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
             ) as client:
+
                 response = await client.request(
                     method=method,
                     url=url,
@@ -94,22 +88,42 @@ class MT5Client:
                     headers=self.headers,
                 )
 
-            response.raise_for_status()
+                response.raise_for_status()
 
-        except httpx.TimeoutException as exc:
-            raise MT5BridgeUnavailableError(
-                "MT5 Bridge is offline or unreachable: request timed out."
-            ) from exc
+        # ----------------------------------------------------------
+        # TIMEOUT
+        # ----------------------------------------------------------
 
-        except httpx.ConnectError as exc:
+        except httpx.TimeoutException:
+            raise MT5BridgeUnavailableError("MT5 Bridge request timed out.") from None
+
+        # ----------------------------------------------------------
+        # CONNECTION / TRANSPORT FAILURE
+        # ----------------------------------------------------------
+
+        except httpx.TransportError:
             raise MT5BridgeUnavailableError(
-                "MT5 Bridge is offline or unreachable."
-            ) from exc
+                "MT5 Bridge is temporarily unreachable."
+            ) from None
+
+        # ----------------------------------------------------------
+        # HTTP ERRORS
+        # ----------------------------------------------------------
 
         except httpx.HTTPStatusError as exc:
-            response = exc.response
 
-            detail: str | None = None
+            response = exc.response
+            status_code = response.status_code
+
+            # These responses normally indicate that the bridge
+            # or its upstream connection is temporarily unavailable.
+
+            if status_code in (502,408, 503, 504):
+                raise MT5BridgeUnavailableError(
+                    f"MT5 Bridge temporarily unavailable " f"(HTTP {status_code})."
+                ) from None
+
+            detail = None
 
             try:
                 payload = response.json()
@@ -121,37 +135,41 @@ class MT5Client:
                         detail = str(raw_detail)
 
             except ValueError:
-                detail = None
+                pass
+
+            message = (
+                f"MT5 Bridge returned HTTP {status_code} " f"for {method} {endpoint}."
+            )
 
             if detail:
-                raise RuntimeError(
-                    f"MT5 Bridge returned HTTP "
-                    f"{response.status_code} for "
-                    f"{method} {endpoint}: {detail}",
-                ) from exc
+                message = f"{message} {detail}"
 
-            raise RuntimeError(
-                f"MT5 Bridge returned HTTP "
-                f"{response.status_code} for "
-                f"{method} {endpoint}.",
-            ) from exc
+            raise RuntimeError(message) from None
 
-        except httpx.RequestError as exc:
+        # ----------------------------------------------------------
+        # OTHER REQUEST ERRORS
+        # ----------------------------------------------------------
+
+        except httpx.RequestError:
             raise RuntimeError(
-                f"MT5 Bridge request failed: " f"{method} {endpoint}: {exc}",
-            ) from exc
+                f"MT5 Bridge request configuration failed: " f"{method} {endpoint}."
+            ) from None
+
+        # ----------------------------------------------------------
+        # RESPONSE DESERIALIZATION
+        # ----------------------------------------------------------
 
         try:
             return response.json()
 
-        except ValueError as exc:
+        except ValueError:
             raise RuntimeError(
-                f"MT5 Bridge returned invalid JSON for " f"{method} {endpoint}.",
-            ) from exc
+                f"MT5 Bridge returned invalid JSON " f"for {method} {endpoint}."
+            ) from None
 
-    # ==================================================================
+    # ==============================================================
     # GET
-    # ==================================================================
+    # ==============================================================
 
     async def get(
         self,
@@ -159,19 +177,6 @@ class MT5Client:
         *,
         params: dict[str, Any] | None = None,
     ) -> Any:
-        """
-        Send a GET request to the MT5 Bridge.
-
-        Example:
-
-            await client.get(
-                "/symbols/XAUUSD.s/candles",
-                params={
-                    "timeframe": "M15",
-                    "count": 200,
-                },
-            )
-        """
 
         return await self._request(
             "GET",
@@ -179,9 +184,9 @@ class MT5Client:
             params=params,
         )
 
-    # ==================================================================
+    # ==============================================================
     # POST
-    # ==================================================================
+    # ==============================================================
 
     async def post(
         self,
@@ -190,11 +195,6 @@ class MT5Client:
         *,
         params: dict[str, Any] | None = None,
     ) -> Any:
-        """
-        Send a POST request to the MT5 Bridge.
-
-        `data` is serialized as JSON.
-        """
 
         return await self._request(
             "POST",
@@ -203,9 +203,9 @@ class MT5Client:
             json=data,
         )
 
-    # ==================================================================
+    # ==============================================================
     # PATCH
-    # ==================================================================
+    # ==============================================================
 
     async def patch(
         self,
@@ -214,12 +214,6 @@ class MT5Client:
         *,
         params: dict[str, Any] | None = None,
     ) -> Any:
-        """
-        Send a PATCH request to the MT5 Bridge.
-
-        Used primarily for broker-side position modifications such
-        as stop-loss and take-profit changes.
-        """
 
         return await self._request(
             "PATCH",

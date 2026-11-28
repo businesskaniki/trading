@@ -7,6 +7,7 @@ from typing import Any
 import MetaTrader5 as mt5
 from fastapi import APIRouter, HTTPException, Query
 
+from app.broker.errors import MT5ConnectionError
 from app.broker.market_data import MarketDataBroker
 from app.broker.mt5_lock import mt5_synchronized
 from app.schemas.market_data import MarketTick
@@ -294,9 +295,10 @@ def get_tick(symbol: str):
             _retrieve_tick(symbol)
         )
 
-    except Exception as exc:
-        logger_exception = exc
+    except MT5ConnectionError:
+        raise
 
+    except Exception as exc:
         # The synchronized operation has exited, so checking the
         # connection service here cannot deadlock with its MT5 lock.
         if not connection_service.is_connected():
@@ -304,12 +306,12 @@ def get_tick(symbol: str):
                 operation="retrieving a market tick",
                 symbol=symbol,
                 mt5_error=_last_mt5_error(),
-            ) from logger_exception
+            ) from exc
 
         raise HTTPException(
             status_code=502,
             detail=f"MT5 failed to retrieve a tick for {symbol}.",
-        ) from logger_exception
+        ) from exc
 
     if tick is None:
         _raise_if_connection_failed(
@@ -373,6 +375,10 @@ def subscribe_symbol(symbol: str):
 
     try:
         result, error = _prepare_symbol_subscription(symbol)
+
+    except MT5ConnectionError:
+        raise
+
     except Exception as exc:
         if not connection_service.is_connected():
             raise _connection_unavailable(
@@ -591,6 +597,9 @@ def get_candles(
                 end=end,
             )
         )
+
+    except MT5ConnectionError:
+        raise
 
     except Exception as exc:
         if not connection_service.is_connected():

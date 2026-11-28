@@ -31,10 +31,62 @@ import {
   resumeEngine,
 } from "../../redux/dashboard/engine/engineThunks";
 
-import { fetchTradingUniverse } from "../../redux/dashboard/symbols/symbolsThunks";
+import {
+  fetchAccountSymbols,
+  fetchTradingUniverse,
+} from "../../redux/dashboard/symbols/symbolsThunks";
+
 import { fetchAccounts } from "../../redux/dashboard/accounts/accountsThunks";
 
 import "../../css/dashboard.css";
+
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
+const getTradeProfit = (trade) => {
+  const values = [
+    trade?.net_profit,
+    trade?.profit,
+    trade?.realized_profit,
+    trade?.pnl,
+  ];
+
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") {
+      continue;
+    }
+
+    const number = Number(value);
+
+    if (Number.isFinite(number)) {
+      return number;
+    }
+  }
+
+  return null;
+};
+
+const getSymbolName = (record, symbolById) => {
+  const accountSymbolId = record?.account_symbol_id;
+  const symbolId = record?.symbol_id;
+
+  return (
+    (accountSymbolId != null && symbolById[String(accountSymbolId)]) ||
+    (symbolId != null && symbolById[String(symbolId)]) ||
+    record?.broker_symbol ||
+    record?.symbol_name ||
+    (typeof record?.symbol === "string" ? record.symbol : null) ||
+    null
+  );
+};
+
+const isOpenPosition = (position) =>
+  String(position?.status || "").toUpperCase() === "OPEN";
+
+// --------------------------------------------------
+// DASHBOARD
+// --------------------------------------------------
 
 const Dashboard = () => {
   const dispatch = useDispatch();
@@ -48,9 +100,11 @@ const Dashboard = () => {
   const positions = Array.isArray(dashboardState.positions)
     ? dashboardState.positions
     : [];
+
   const trades = Array.isArray(dashboardState.trades)
     ? dashboardState.trades
     : [];
+
   const loading = dashboardState.loading;
   const error = dashboardState.error;
   const brokerAccount = dashboardState.brokerAccount;
@@ -62,9 +116,9 @@ const Dashboard = () => {
 
   const accountsState = useSelector((state) => state.accounts || {});
 
-  const selectedAccount = accountsState?.selectedAccount || null;
+  const selectedAccount = accountsState.selectedAccount || null;
 
-  const accountList = Array.isArray(accountsState?.accounts)
+  const accountList = Array.isArray(accountsState.accounts)
     ? accountsState.accounts
     : [];
 
@@ -85,7 +139,12 @@ const Dashboard = () => {
   );
 
   const accountSymbols = useSelector((state) => {
+    if (dataAccountId == null) {
+      return [];
+    }
+
     const symbols = state.symbols?.symbolsByAccount?.[String(dataAccountId)];
+
     return Array.isArray(symbols) ? symbols : [];
   });
 
@@ -102,29 +161,13 @@ const Dashboard = () => {
   const engineStarting = engineStatus === "STARTING";
   const engineStopping = engineStatus === "STOPPING";
 
-  const engineBusy = engineStarting || engineStopping || engine.actionLoading;
+  const engineBusy =
+    engineStarting || engineStopping || Boolean(engine.actionLoading);
 
   const engineAccount = engine.account || null;
 
   // --------------------------------------------------
   // LIVE PIPELINE STATE
-  // --------------------------------------------------
-  //
-  // Expected backend response:
-  //
-  // pipeline: {
-  //   configured: true,
-  //   running: true,
-  //   details: {
-  //     started: true,
-  //     stats: {
-  //       received: 0,
-  //       risk_evaluations: 0,
-  //       approved: 0,
-  //       ...
-  //     }
-  //   }
-  // }
   // --------------------------------------------------
 
   const pipelineContainer =
@@ -216,17 +259,17 @@ const Dashboard = () => {
         dispatched = dispatch(
           arg === undefined ? thunkCreator() : thunkCreator(arg),
         );
-      } catch (error) {
+      } catch (requestError) {
         console.error("[AQE Request] THROWN", {
           trigger,
           thunk: label,
           thunkType,
           arg: arg === undefined ? null : arg,
           durationMs: Math.round(performance.now() - startedAt),
-          error,
+          error: requestError,
         });
 
-        throw error;
+        throw requestError;
       }
 
       let trackedPromise;
@@ -259,17 +302,17 @@ const Dashboard = () => {
 
           return action;
         })
-        .catch((error) => {
+        .catch((requestError) => {
           console.error("[AQE Request] THROWN", {
             trigger,
             thunk: label,
             thunkType,
             arg: arg === undefined ? null : arg,
             durationMs: Math.round(performance.now() - startedAt),
-            error,
+            error: requestError,
           });
 
-          throw error;
+          throw requestError;
         })
         .finally(() => {
           if (inFlightRequestsRef.current.get(key) === trackedPromise) {
@@ -315,6 +358,15 @@ const Dashboard = () => {
 
     runRequest("account-data-load", "fetchTrades", fetchTrades, dataAccountId);
 
+    // Load all account symbols for position and trade name resolution.
+    runRequest(
+      "account-data-load",
+      "fetchAccountSymbols",
+      fetchAccountSymbols,
+      dataAccountId,
+    );
+
+    // Load enabled symbols separately for the trading universe.
     runRequest(
       "account-data-load",
       "fetchTradingUniverse",
@@ -373,6 +425,14 @@ const Dashboard = () => {
       );
 
       runRequest("manual-refresh", "fetchTrades", fetchTrades, dataAccountId);
+
+      // Refresh the account symbol lookup as well.
+      runRequest(
+        "manual-refresh",
+        "fetchAccountSymbols",
+        fetchAccountSymbols,
+        dataAccountId,
+      );
 
       runRequest(
         "manual-refresh",
@@ -626,9 +686,10 @@ const Dashboard = () => {
   // SELECTED SYMBOLS
   // --------------------------------------------------
 
-  const activeSymbols = useMemo(() => {
-    return selectedSymbols.filter((symbol) => symbol.enabled === true);
-  }, [selectedSymbols]);
+  const activeSymbols = useMemo(
+    () => selectedSymbols.filter((symbol) => symbol.enabled === true),
+    [selectedSymbols],
+  );
 
   // --------------------------------------------------
   // SYMBOL LOOKUP
@@ -641,11 +702,21 @@ const Dashboard = () => {
       const name =
         symbol.broker_symbol ||
         symbol.name ||
-        symbol.symbol ||
-        symbol.symbol_name;
+        symbol.symbol_name ||
+        symbol.symbol;
 
-      if (symbol.id && name) {
-        map[symbol.id] = name;
+      if (typeof name !== "string" || !name.trim()) {
+        return;
+      }
+
+      // Account-specific symbol ID.
+      if (symbol.id != null) {
+        map[String(symbol.id)] = name;
+      }
+
+      // Canonical Symbol ID used by Position and Trade.
+      if (symbol.symbol_id != null) {
+        map[String(symbol.symbol_id)] = name;
       }
     });
 
@@ -659,12 +730,7 @@ const Dashboard = () => {
   const livePositions = useMemo(
     () =>
       positions.map((position) => {
-        const symbol =
-          symbolById[position.account_symbol_id] ||
-          symbolById[position.symbol_id] ||
-          position.broker_symbol ||
-          position.symbol_name ||
-          position.symbol;
+        const symbol = getSymbolName(position, symbolById);
 
         const currentPrice = Number(
           position.current_price ?? position.price_current ?? 0,
@@ -692,6 +758,8 @@ const Dashboard = () => {
           ...position,
           displaySymbol: symbol || "—",
           liveCurrentPrice: currentPrice,
+          liveEntryPrice: entryPrice,
+          liveVolume: volume,
           liveFloatingProfit: floatingProfit,
         };
       }),
@@ -703,10 +771,7 @@ const Dashboard = () => {
   // --------------------------------------------------
 
   const openPositions = useMemo(
-    () =>
-      livePositions.filter(
-        (position) => position.status === "OPEN" || position.status === "open",
-      ),
+    () => livePositions.filter(isOpenPosition),
     [livePositions],
   );
 
@@ -729,12 +794,14 @@ const Dashboard = () => {
 
   const winningTrades = useMemo(
     () =>
-      trades.filter(
-        (trade) =>
-          trade.result === "WIN" ||
-          trade.result === "win" ||
-          Number(trade.profit ?? trade.realized_profit ?? 0) > 0,
-      ).length,
+      trades.filter((trade) => {
+        if (String(trade.result || "").toUpperCase() === "WIN") {
+          return true;
+        }
+
+        const profit = getTradeProfit(trade);
+        return profit !== null && profit > 0;
+      }).length,
     [trades],
   );
 
@@ -1031,7 +1098,6 @@ const Dashboard = () => {
 
           <div className="engine-runtime__item">
             <span>Execution</span>
-
             <strong>{engine.execution ? "ACTIVE" : "—"}</strong>
           </div>
         </section>
@@ -1356,12 +1422,13 @@ const Dashboard = () => {
 
               <tbody>
                 {openPositions.map((position) => {
-                  const direction = position.direction || position.type || "—";
+                  const direction = String(
+                    position.direction || position.type || "",
+                  ).toUpperCase();
 
-                  const normalizedDirection = String(direction).toUpperCase();
-                  const isBuy =
-                    normalizedDirection === "BUY" ||
-                    normalizedDirection === "LONG";
+                  const isBuy = direction === "BUY" || direction === "LONG";
+
+                  const isSell = direction === "SELL" || direction === "SHORT";
 
                   return (
                     <tr key={position.id}>
@@ -1370,25 +1437,24 @@ const Dashboard = () => {
                       </td>
 
                       <td>
-                        <span className={`direction ${isBuy ? "buy" : "sell"}`}>
-                          {isBuy ? <FaArrowUp /> : <FaArrowDown />}
-                          {direction}
+                        <span
+                          className={`direction ${
+                            isBuy ? "buy" : isSell ? "sell" : ""
+                          }`}
+                        >
+                          {isBuy ? (
+                            <FaArrowUp />
+                          ) : isSell ? (
+                            <FaArrowDown />
+                          ) : null}
+
+                          {direction || "—"}
                         </span>
                       </td>
 
-                      <td>
-                        {formatNumber(
-                          position.current_volume || position.volume,
-                        )}
-                      </td>
+                      <td>{formatNumber(position.liveVolume)}</td>
 
-                      <td>
-                        {formatNumber(
-                          position.entry_price ||
-                            position.open_price ||
-                            position.price_open,
-                        )}
-                      </td>
+                      <td>{formatNumber(position.liveEntryPrice)}</td>
 
                       <td>{formatNumber(position.liveCurrentPrice)}</td>
 
@@ -1437,29 +1503,34 @@ const Dashboard = () => {
           {trades.length > 0 ? (
             <div className="trade-list">
               {trades.slice(0, 6).map((trade) => {
-                const profit = Number(
-                  trade.profit ?? trade.realized_profit ?? trade.pnl ?? 0,
-                );
+                const profit = getTradeProfit(trade);
+                const symbol = getSymbolName(trade, symbolById);
 
-                const symbol =
-                  trade.broker_symbol ||
-                  trade.symbol_name ||
-                  trade.symbol ||
-                  "Unknown";
+                const direction = String(
+                  trade.direction || trade.type || "TRADE",
+                ).toUpperCase();
 
                 return (
                   <div className="trade-row" key={trade.id}>
                     <div>
-                      <strong>{symbol}</strong>
-                      <span>{trade.direction || trade.type || "TRADE"}</span>
+                      <strong>{symbol || "Unknown"}</strong>
+                      <span>{direction}</span>
                     </div>
 
                     <strong
                       className={
-                        profit > 0 ? "positive" : profit < 0 ? "negative" : ""
+                        profit === null
+                          ? ""
+                          : profit > 0
+                            ? "positive"
+                            : profit < 0
+                              ? "negative"
+                              : ""
                       }
                     >
-                      {formatMoney(profit, accountCurrency)}
+                      {profit === null
+                        ? "—"
+                        : formatMoney(profit, accountCurrency)}
                     </strong>
                   </div>
                 );

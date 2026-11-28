@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import MetaTrader5 as mt5
 
+from app.broker.errors import (
+    MT5ConnectionError,
+    is_mt5_connection_error,
+)
+
 
 class PositionBroker:
     """
@@ -11,6 +16,28 @@ class PositionBroker:
     Business logic and response normalization belong to the
     service layer.
     """
+
+    @staticmethod
+    def _raise_mt5_error(operation: str) -> None:
+        """
+        Raise a connection exception for MT5 IPC failures.
+
+        Other MT5 failures remain ordinary RuntimeError exceptions.
+        """
+
+        error = mt5.last_error()
+
+        if is_mt5_connection_error(error):
+            raise MT5ConnectionError(
+                operation=operation,
+                mt5_error=error,
+            )
+
+        raise RuntimeError(f"{operation} MT5 error: {error}")
+
+    # ==========================================================
+    # POSITION RETRIEVAL
+    # ==========================================================
 
     @staticmethod
     def positions():
@@ -28,9 +55,7 @@ class PositionBroker:
         positions = mt5.positions_get()
 
         if positions is None:
-            raise RuntimeError(
-                "Failed to retrieve MT5 positions. " f"MT5 error: {mt5.last_error()}"
-            )
+            PositionBroker._raise_mt5_error("Failed to retrieve MT5 positions.")
 
         return positions
 
@@ -40,7 +65,14 @@ class PositionBroker:
         Return a single MT5 position by broker position ticket.
         """
 
-        return mt5.positions_get(ticket=ticket)
+        result = mt5.positions_get(ticket=ticket)
+
+        if result is None:
+            PositionBroker._raise_mt5_error(
+                f"Failed to retrieve MT5 position {ticket}."
+            )
+
+        return result
 
     @staticmethod
     def by_symbol(symbol: str):
@@ -48,7 +80,18 @@ class PositionBroker:
         Return all open MT5 positions for a symbol.
         """
 
-        return mt5.positions_get(symbol=symbol)
+        result = mt5.positions_get(symbol=symbol)
+
+        if result is None:
+            PositionBroker._raise_mt5_error(
+                f"Failed to retrieve MT5 positions for symbol '{symbol}'."
+            )
+
+        return result
+
+    # ==========================================================
+    # POSITION CLOSE
+    # ==========================================================
 
     @staticmethod
     def close(ticket: int):
@@ -61,6 +104,11 @@ class PositionBroker:
 
         positions = mt5.positions_get(ticket=ticket)
 
+        if positions is None:
+            PositionBroker._raise_mt5_error(
+                f"Failed to retrieve MT5 position {ticket} for closing."
+            )
+
         if not positions:
             return None
 
@@ -69,8 +117,8 @@ class PositionBroker:
         tick = mt5.symbol_info_tick(position.symbol)
 
         if tick is None:
-            raise RuntimeError(
-                f"Unable to retrieve tick for " f"position symbol '{position.symbol}'."
+            PositionBroker._raise_mt5_error(
+                f"Unable to retrieve tick for position symbol '{position.symbol}'."
             )
 
         if position.type == mt5.POSITION_TYPE_BUY:
@@ -99,9 +147,7 @@ class PositionBroker:
         result = mt5.order_send(request)
 
         if result is None:
-            raise RuntimeError(
-                "Position close failed. " f"MT5 error: {mt5.last_error()}"
-            )
+            PositionBroker._raise_mt5_error("Position close failed.")
 
         if result.retcode not in (
             mt5.TRADE_RETCODE_DONE,
@@ -124,6 +170,10 @@ class PositionBroker:
             "position": getattr(result, "position", None),
         }
 
+    # ==========================================================
+    # POSITION MODIFICATION
+    # ==========================================================
+
     @staticmethod
     def modify(
         ticket: int,
@@ -135,6 +185,11 @@ class PositionBroker:
         """
 
         positions = mt5.positions_get(ticket=ticket)
+
+        if positions is None:
+            PositionBroker._raise_mt5_error(
+                f"Failed to retrieve MT5 position {ticket} for modification."
+            )
 
         if not positions:
             return None
@@ -155,9 +210,7 @@ class PositionBroker:
         result = mt5.order_send(request)
 
         if result is None:
-            raise RuntimeError(
-                "Position modification failed. " f"MT5 error: {mt5.last_error()}"
-            )
+            PositionBroker._raise_mt5_error("Position modification failed.")
 
         if result.retcode != mt5.TRADE_RETCODE_DONE:
             raise RuntimeError(

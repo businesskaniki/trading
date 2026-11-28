@@ -13,6 +13,7 @@ from app.schemas.trading_account import (
     TradingAccountUpdate,
 )
 from strategies.synchronization import StrategySynchronizationService
+from app.database.models.risk_profile import RiskProfile
 
 
 class TradingAccountService:
@@ -104,6 +105,7 @@ class TradingAccountService:
             is_demo=data.is_demo,
             bridge_url=data.bridge_url,
             credentials_encrypted=encrypted_credentials,
+            risk_profile=RiskProfile(),
         )
 
         self.repository.add(account)

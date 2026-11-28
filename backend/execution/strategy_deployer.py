@@ -271,11 +271,16 @@ class LiveStrategyDeployer:
                         definition=definition,
                     )
 
+                    strategy_symbols = self._resolve_strategy_symbols(
+                        run=run,
+                        account_symbols=account_symbols,
+                    )
+
                     config = self._build_config(
                         run=run,
                         definition=definition,
                         account_id=account_id,
-                        symbols=account_symbols,
+                        symbols=strategy_symbols,
                     )
 
                 except StrategyDeploymentError as exc:
@@ -454,11 +459,16 @@ class LiveStrategyDeployer:
                 definition=definition,
             )
 
+            strategy_symbols = self._resolve_strategy_symbols(
+                run=run,
+                account_symbols=account_symbols,
+            )
+
             config = self._build_config(
                 run=run,
                 definition=definition,
                 account_id=account_id,
-                symbols=account_symbols,
+                symbols=strategy_symbols,
             )
 
         try:
@@ -537,6 +547,72 @@ class LiveStrategyDeployer:
             )
         )
 
+    
+    @staticmethod
+    def _resolve_strategy_symbols(
+        *,
+        run: StrategyRun,
+        account_symbols: Sequence[str],
+    ) -> tuple[str, ...]:
+        """
+        Resolve and validate the symbols allocated to one StrategyRun.
+
+        StrategyRun.symbols defines the strategy's allocation.
+        AccountSymbol.enabled defines the maximum account universe.
+
+        An empty allocation or a symbol outside the enabled account
+        universe must never grant broader trading permissions.
+        """
+
+        configured_symbols = run.symbols
+
+        if not isinstance(configured_symbols, (list, tuple)):
+            raise StrategyDeploymentError(
+                f"Strategy run '{run.id}' has an invalid symbol allocation."
+            )
+
+        strategy_symbols: list[str] = []
+        seen: set[str] = set()
+
+        for value in configured_symbols:
+            if not isinstance(value, str):
+                raise StrategyDeploymentError(
+                    f"Strategy run '{run.id}' contains a non-string "
+                    "symbol allocation."
+                )
+
+            symbol = value.strip().upper()
+
+            if symbol and symbol not in seen:
+                strategy_symbols.append(symbol)
+                seen.add(symbol)
+
+        if not strategy_symbols:
+            raise StrategyDeploymentError(
+                f"Strategy run '{run.id}' has no allocated symbols. "
+                "Allocate at least one enabled account symbol before deployment."
+            )
+
+        enabled_symbols = {
+            str(symbol).strip().upper()
+            for symbol in account_symbols
+            if str(symbol).strip()
+        }
+
+        unavailable = [
+            symbol
+            for symbol in strategy_symbols
+            if symbol not in enabled_symbols
+        ]
+
+        if unavailable:
+            raise StrategyDeploymentError(
+                f"Strategy run '{run.id}' is allocated symbols "
+                f"that are not enabled for its account: {unavailable}."
+            )
+
+        return tuple(strategy_symbols)
+    
     # ==================================================================
     # VALIDATION
     # ==================================================================

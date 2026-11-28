@@ -40,6 +40,7 @@ from .events import (
 )
 from .exceptions import ExecutionBrokerError, ExecutionRejectedError
 from .mapper import RiskDecisionMapper
+from app.database.models.strategy_run import StrategyRun
 
 logger = logging.getLogger(__name__)
 
@@ -395,7 +396,114 @@ class ExecutionEngine:
         # Defensive guard for future additions to ExecutionStatus.
         raise ExecutionBrokerError(
             "Unsupported broker execution result status: " f"{result.status!r}."
+    
         )
+
+
+    @staticmethod
+    async def _validate_strategy_symbol_allocation(
+        *,
+        db: AsyncSession,
+        decision: RiskDecision,
+    ) -> None:
+        """
+        Verify that a strategy is authorized to trade the requested symbol.
+
+        StrategyRun.symbols is the authoritative strategy allocation.
+        AccountSymbol.enabled remains the account-level permission.
+
+        Missing, invalid, disabled, or mismatched strategy allocations
+        must fail closed before an AQE Order is created.
+        """
+
+        try:
+            strategy_run_id = UUID(str(decision.strategy_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise ExecutionRejectedError(
+                "Execution requires a valid StrategyRun UUID. "
+                f"Received strategy_id={decision.strategy_id!r}."
+            ) from exc
+
+        result = await db.execute(
+            select(StrategyRun).where(
+                StrategyRun.id == strategy_run_id,
+                StrategyRun.account_id == decision.account_id,
+            )
+        )
+
+        strategy_run = result.scalar_one_or_none()
+
+        if strategy_run is None:
+            raise ExecutionRejectedError(
+                "Execution rejected because the originating StrategyRun "
+                "does not exist or does not belong to the decision account. "
+                f"strategy_id={decision.strategy_id!r} "
+                f"account_id={decision.account_id!s}."
+            )
+
+        if not strategy_run.enabled:
+            raise ExecutionRejectedError(
+                "Execution rejected because the originating StrategyRun "
+                f"is disabled. strategy_id={decision.strategy_id!r}."
+            )
+
+        persisted_name = (
+            str(strategy_run.strategy_name).strip().casefold()
+        )
+        decision_name = (
+            str(decision.strategy_name).strip().casefold()
+        )
+
+        if not persisted_name or persisted_name != decision_name:
+            raise ExecutionRejectedError(
+                "Execution rejected because the strategy identity "
+                "does not match its persisted StrategyRun. "
+                f"strategy_id={decision.strategy_id!r}."
+            )
+
+        configured_symbols = strategy_run.symbols
+
+        if not isinstance(configured_symbols, (list, tuple)):
+            raise ExecutionRejectedError(
+                "Execution rejected because the StrategyRun has "
+                "an invalid symbol allocation. "
+                f"strategy_id={decision.strategy_id!r}."
+            )
+
+        allowed_symbols: set[str] = set()
+
+        for value in configured_symbols:
+            if not isinstance(value, str):
+                raise ExecutionRejectedError(
+                    "Execution rejected because the StrategyRun "
+                    "contains an invalid allocated symbol. "
+                    f"strategy_id={decision.strategy_id!r}."
+                )
+
+            symbol = value.strip().upper()
+
+            if symbol:
+                allowed_symbols.add(symbol)
+
+        if not allowed_symbols:
+            raise ExecutionRejectedError(
+                "Execution rejected because the StrategyRun has "
+                "no allocated symbols. "
+                f"strategy_id={decision.strategy_id!r}."
+            )
+
+        requested_symbol = str(decision.symbol).strip().upper()
+
+        if requested_symbol not in allowed_symbols:
+            raise ExecutionRejectedError(
+                "Execution rejected because the strategy is not "
+                "allocated to the requested symbol. "
+                f"strategy_id={decision.strategy_id!r} "
+                f"strategy={strategy_run.strategy_name!r} "
+                f"requested_symbol={requested_symbol!r} "
+                f"allocated_symbols={sorted(allowed_symbols)!r}."
+            )
+
 
     async def _create_order(
         self,
@@ -406,7 +514,10 @@ class ExecutionEngine:
         """Create an order, or reuse a matching CREATED order for safe retry."""
         async with self._session_factory() as db:
             orders = OrderRepository(db)
-
+            await self._validate_strategy_symbol_allocation(
+                db=db,
+                decision=decision,
+            )
             symbol_id = await self._resolve_canonical_symbol_id(
                 db=db,
                 symbol=decision.symbol,

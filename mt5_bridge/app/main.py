@@ -1,17 +1,17 @@
-
 from __future__ import annotations
 
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app.api.router import router
+from app.broker.errors import MT5ConnectionError
 from app.infrastructure.redis.client import redis_client
 from app.services.connection_service import connection_service
 from app.services.market_data_service import market_data_service
-
 
 logger = logging.getLogger("mt5_bridge.lifecycle")
 
@@ -127,6 +127,37 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(MT5ConnectionError)
+async def handle_mt5_connection_error(
+    request: Request,
+    exc: MT5ConnectionError,
+) -> JSONResponse:
+    """
+    Return a controlled HTTP 503 response when MT5 terminal IPC is lost.
+
+    Automatic reconnection is handled independently by ConnectionService.
+    """
+
+    logger.debug(
+        "MT5 request unavailable. operation=%s path=%s error=%r",
+        exc.operation,
+        request.url.path,
+        exc.mt5_error,
+    )
+
+    return JSONResponse(
+        status_code=503,
+        content={
+            "success": False,
+            "message": (
+                "MetaTrader 5 terminal is temporarily unavailable. "
+                "Automatic reconnection is in progress. Please retry shortly."
+            ),
+        },
+    )
+
 
 # Authentication is provided by app.api.router.
 # Do not add a second bridge-token dependency here.

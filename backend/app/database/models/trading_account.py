@@ -25,6 +25,7 @@ from app.database.base import UUIDMixin
 
 if TYPE_CHECKING:
     from .strategy_run import StrategyRun
+    from .risk_profile import RiskProfile
 
 
 class TradingAccount(UUIDMixin, TimestampMixin, Base):
@@ -254,6 +255,13 @@ class TradingAccount(UUIDMixin, TimestampMixin, Base):
     # ==========================================================
     # Representation
     # ==========================================================
+    risk_profile: Mapped["RiskProfile | None"] = relationship(
+        "RiskProfile",
+        back_populates="account",
+        cascade="all, delete-orphan",
+        uselist=False,
+        lazy="raise",
+    )
 
     def __repr__(self) -> str:
         return (

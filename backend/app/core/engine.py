@@ -35,6 +35,7 @@ from strategies.bootstrap import strategy_bootstrap
 from strategies.core import StrategyMode, StrategyStatus
 from strategies.synchronization import StrategySynchronizationService
 from app.market_data.candle_builder import LiveCandleBuilder
+from app.services.mt5_bridge_service import MT5BridgeError
 
 logger = logging.getLogger(__name__)
 
@@ -806,7 +807,18 @@ class AQEEngine:
         await runtime.market_data_consumer.start()
 
         # Synchronize enabled account symbols with bridge subscriptions.
-        await runtime.market_data_subscription_manager.reconcile()
+        try:
+            await runtime.market_data_subscription_manager.reconcile()
+
+        except MT5BridgeError as exc:
+            logger.warning(
+                "MT5 Bridge unavailable during initial market-data "
+                "subscription reconciliation. Runtime will continue "
+                "and market-data subscriptions remain unconfirmed. "
+                "account_id=%s error=%s",
+                runtime.account.account_id,
+                exc,
+            )
 
         # Start periodic historical-data synchronization.
         await runtime.historical_data_synchronizer.start()

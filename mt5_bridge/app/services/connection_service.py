@@ -13,6 +13,7 @@ from typing import Any, Callable
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from app.broker.errors import is_mt5_connection_error
 from app.broker.mt5_client import MT5Client
 from app.core.config import settings
 
@@ -376,6 +377,7 @@ class ConnectionService:
 
             self.last_error = None
             return True
+
         except Exception as exc:
             self.last_error = str(exc)
             logger.warning("MT5 connection health check failed: %s", exc)
@@ -436,6 +438,7 @@ class ConnectionService:
 
         if not isinstance(result, dict):
             raise RuntimeError("AQE credential recovery returned an invalid response.")
+
         return result
 
     async def _restore_credentials_from_aqe(
@@ -532,6 +535,7 @@ class ConnectionService:
                 raise ValueError("MT5 password cannot be empty.")
             if not normalized_server:
                 raise ValueError("MT5 server cannot be empty.")
+
         except (TypeError, ValueError) as exc:
             with self._lock:
                 self.last_error = str(exc)
@@ -562,12 +566,25 @@ class ConnectionService:
                     password=normalized_password,
                     server=normalized_server,
                 )
+
                 if not connected:
                     self._record_failed_attempt_locked(self._read_client_error_locked())
                     return False
+
                 account = self.client.account_info()
+
             except Exception as exc:
-                logger.exception("MT5 connection request failed.")
+                if is_mt5_connection_error(exc):
+                    logger.warning(
+                        "MT5 connection request interrupted by an IPC failure. "
+                        "login=%s server=%s error=%s",
+                        normalized_login,
+                        normalized_server,
+                        exc,
+                    )
+                else:
+                    logger.exception("MT5 connection request failed.")
+
                 self._record_failed_attempt_locked(str(exc))
                 return False
 
@@ -672,8 +689,10 @@ class ConnectionService:
         with self._lock:
             if self._stopping:
                 return False
+
             if expected_generation != self._session_generation:
                 return False
+
             if (
                 not self._auto_reconnect
                 or self._auth_blocked
@@ -682,6 +701,7 @@ class ConnectionService:
                 or self._password is None
             ):
                 return False
+
             if time.monotonic() < self._next_retry_at:
                 return False
 
@@ -706,12 +726,25 @@ class ConnectionService:
                     password=password,
                     server=server,
                 )
+
                 if not connected:
                     self._record_failed_attempt_locked(self._read_client_error_locked())
                     return False
+
                 account = self.client.account_info()
+
             except Exception as exc:
-                logger.exception("Automatic MT5 reconnection failed.")
+                if is_mt5_connection_error(exc):
+                    logger.warning(
+                        "Automatic MT5 reconnection interrupted by "
+                        "an IPC failure. login=%s server=%s error=%s",
+                        login,
+                        server,
+                        exc,
+                    )
+                else:
+                    logger.exception("Automatic MT5 reconnection failed.")
+
                 self._record_failed_attempt_locked(str(exc))
                 return False
 
@@ -747,6 +780,7 @@ class ConnectionService:
     async def _monitor(self) -> None:
         """Monitor MT5 and recover credentials/session with bounded retries."""
         interval = max(float(settings.MT5_RECONNECT_INTERVAL), 1.0)
+
         logger.info(
             "MT5 connection monitor started; interval=%.1f seconds.",
             interval,
@@ -755,8 +789,10 @@ class ConnectionService:
         while not self._stopping:
             try:
                 now = time.monotonic()
+
                 with self._lock:
                     should_probe = now >= self._next_internet_probe_at
+
                     if should_probe:
                         self._next_internet_probe_at = (
                             now + self.INTERNET_PROBE_INTERVAL
@@ -772,6 +808,7 @@ class ConnectionService:
                             "Public internet probe failed.",
                             exc_info=True,
                         )
+
                     with self._lock:
                         self._internet_connected = bool(internet)
                         self._last_internet_check_at = time.time()
@@ -789,15 +826,19 @@ class ConnectionService:
 
                 if has_target:
                     connected = await asyncio.to_thread(self.is_connected)
+
                     action = "none"
+
                     with self._lock:
                         if generation == self._session_generation:
                             if connected:
                                 self._reset_retry_state_locked()
                                 self._recovery_state = "ONLINE"
                                 self._last_recovery_action = "MT5 connection healthy."
+
                             elif self._auth_blocked:
                                 self._recovery_state = "AUTH_REQUIRED"
+
                             elif time.monotonic() >= self._next_retry_at:
                                 action = (
                                     "credentials"
@@ -811,6 +852,7 @@ class ConnectionService:
                             int(target_login),
                             str(target_server),
                         )
+
                     elif action == "reconnect":
                         await asyncio.to_thread(
                             self._attempt_reconnect,
@@ -819,14 +861,17 @@ class ConnectionService:
 
             except asyncio.CancelledError:
                 raise
+
             except Exception:
                 logger.exception("Unexpected error in MT5 connection monitor.")
+
                 with self._lock:
                     if self._auto_reconnect and not self._auth_blocked:
                         self._recovery_state = "DEGRADED"
 
             if self._stopping:
                 break
+
             await asyncio.sleep(interval)
 
         logger.info("MT5 connection monitor stopped.")
@@ -838,6 +883,7 @@ class ConnectionService:
     async def start_monitor(self) -> None:
         """Start the bridge-owned connection monitor."""
         task = self._monitor_task
+
         if task is not None and not task.done():
             return
 
@@ -846,6 +892,7 @@ class ConnectionService:
             self._monitor(),
             name="mt5-connection-monitor",
         )
+
         logger.info("MT5 connection monitor scheduled.")
 
     async def stop_monitor(self) -> None:
@@ -856,6 +903,7 @@ class ConnectionService:
 
         if task is not None:
             task.cancel()
+
             with suppress(asyncio.CancelledError):
                 await task
 
