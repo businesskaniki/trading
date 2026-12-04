@@ -26,6 +26,7 @@ from app.database.base import UUIDMixin
 if TYPE_CHECKING:
     from .strategy_run import StrategyRun
     from .risk_profile import RiskProfile
+    from .position_management_config import PositionManagementConfig
 
 
 class TradingAccount(UUIDMixin, TimestampMixin, Base):
@@ -261,6 +262,16 @@ class TradingAccount(UUIDMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
         uselist=False,
         lazy="raise",
+    )
+
+    position_management_config: Mapped["PositionManagementConfig | None"] = (
+        relationship(
+            "PositionManagementConfig",
+            back_populates="account",
+            cascade="all, delete-orphan",
+            uselist=False,
+            lazy="raise",
+        )
     )
 
     def __repr__(self) -> str:

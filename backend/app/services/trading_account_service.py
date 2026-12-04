@@ -14,6 +14,9 @@ from app.schemas.trading_account import (
 )
 from strategies.synchronization import StrategySynchronizationService
 from app.database.models.risk_profile import RiskProfile
+from app.database.models.position_management_config import (
+    PositionManagementConfig,
+)
 
 
 class TradingAccountService:
@@ -106,6 +109,9 @@ class TradingAccountService:
             bridge_url=data.bridge_url,
             credentials_encrypted=encrypted_credentials,
             risk_profile=RiskProfile(),
+            position_management_config=PositionManagementConfig(
+                enabled=False,
+            ),
         )
 
         self.repository.add(account)

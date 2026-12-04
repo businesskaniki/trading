@@ -21,6 +21,9 @@ from app.database.models.market_candle import MarketCandle
 from app.database.models.historical_candle import HistoricalCandle
 from app.database.models.backtest_job import BacktestJob
 from app.database.models.risk_profile import RiskProfile
+from app.database.models.position_management_config import (
+    PositionManagementConfig,
+)
 
 config = context.config
 

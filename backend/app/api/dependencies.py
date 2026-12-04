@@ -52,6 +52,12 @@ from app.services.trading_account_service import TradingAccountService
 from app.services.user_service import UserService
 from app.repositories.risk_profile_repository import RiskProfileRepository
 from app.services.risk_profile_service import RiskProfileService
+from app.repositories.position_management_repository import (
+    PositionManagementRepository,
+)
+from app.services.position_management_service import (
+    PositionManagementService,
+)
 
 # ==========================================================
 # DATABASE
@@ -364,6 +370,14 @@ def get_risk_profile_service(
     db: AsyncSession = Depends(get_db),
 ) -> RiskProfileService:
     return RiskProfileService(RiskProfileRepository(db))
+
+
+def get_position_management_service(
+    db: AsyncSession = Depends(get_db),
+) -> PositionManagementService:
+    return PositionManagementService(
+        PositionManagementRepository(db),
+    )
 
 
 def get_risk_snapshot_service(

@@ -10,6 +10,32 @@ from app.broker.mt5_lock import mt5_synchronized
 from app.core.logging import logger
 from app.broker.errors import MT5ConnectionError
 
+import logging
+from pathlib import Path
+
+_diagnostic_logger = logging.getLogger("mt5_bridge.btc_history_diagnostic")
+
+if not _diagnostic_logger.handlers:
+    _diagnostic_logger.setLevel(logging.INFO)
+    _diagnostic_logger.propagate = False
+
+    diagnostic_path = (
+        Path(__file__).resolve().parents[2] / "data" / "btc_historical_diagnostic.log"
+    )
+
+    diagnostic_path.parent.mkdir(parents=True, exist_ok=True)
+
+    diagnostic_handler = logging.FileHandler(
+        diagnostic_path,
+        encoding="utf-8",
+    )
+
+    diagnostic_handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+    )
+
+    _diagnostic_logger.addHandler(diagnostic_handler)
+
 
 class MarketDataBroker:
     """
@@ -595,9 +621,7 @@ class MarketDataBroker:
         remains held.
         """
         if tick is None:
-            MarketDataBroker._raise_if_connection_error(
-                f"tick retrieval for {symbol}"
-            )
+            MarketDataBroker._raise_if_connection_error(f"tick retrieval for {symbol}")
 
             logger.warning(
                 "MT5 returned no tick | symbol=%s | last_error=%s",
@@ -715,13 +739,10 @@ class MarketDataBroker:
             tick = mt5.symbol_info_tick(symbol)
 
         except Exception:
-            MarketDataBroker._raise_if_connection_error(
-                f"tick retrieval for {symbol}"
-            )
+            MarketDataBroker._raise_if_connection_error(f"tick retrieval for {symbol}")
 
             logger.exception(
-                "MT5 tick retrieval raised an exception | "
-                "symbol=%s | last_error=%s",
+                "MT5 tick retrieval raised an exception | " "symbol=%s | last_error=%s",
                 symbol,
                 MarketDataBroker._last_error(),
             )
@@ -928,6 +949,157 @@ class MarketDataBroker:
                     f"historical candle retrieval for {symbol}",
                     last_error,
                 )
+
+            # -----------------------------------------------------
+            # BTC HISTORICAL DIAGNOSTIC (file-logged)
+            #
+            # Diagnostic-only. The alternative retrieval is never
+            # returned to AQE and the original `rates` variable is
+            # left unchanged.
+            # -----------------------------------------------------
+
+            if (
+                symbol.upper().startswith("BTCUSD")
+                and requested_start.date() == datetime(2022, 12, 31).date()
+                and timeframe == mt5.TIMEFRAME_M15
+            ):
+                try:
+
+                    # Capture terminal metadata and its error immediately.
+                    terminal_metadata = mt5.terminal_info()
+                    terminal_metadata_error = MarketDataBroker._last_error()
+
+                    terminal_details = (
+                        terminal_metadata._asdict()
+                        if terminal_metadata is not None
+                        else None
+                    )
+
+                    _diagnostic_logger.info(
+                        "TERMINAL METADATA | details=%s | error=%s",
+                        terminal_details,
+                        terminal_metadata_error,
+                    )
+
+                    # Capture BTCUSD symbol metadata and its error.
+                    symbol_metadata = mt5.symbol_info(symbol)
+                    symbol_metadata_error = MarketDataBroker._last_error()
+
+                    symbol_details = (
+                        symbol_metadata._asdict()
+                        if symbol_metadata is not None
+                        else None
+                    )
+
+                    _diagnostic_logger.info(
+                        "SYMBOL METADATA | symbol=%s | details=%s | error=%s",
+                        symbol,
+                        symbol_details,
+                        symbol_metadata_error,
+                    )
+                    range_count = len(rates) if rates is not None else None
+
+                    first_range = (
+                        MarketDataBroker._describe_candle(rates[0])
+                        if range_count
+                        else None
+                    )
+
+                    last_range = (
+                        MarketDataBroker._describe_candle(rates[-1])
+                        if range_count
+                        else None
+                    )
+
+                    _diagnostic_logger.info(
+                        "RANGE RESULT | symbol=%s | timeframe=%s | "
+                        "start=%s | end=%s | count=%s | "
+                        "first=%s | last=%s | error=%s",
+                        symbol,
+                        timeframe,
+                        requested_start.isoformat(),
+                        requested_end.isoformat(),
+                        range_count,
+                        first_range,
+                        last_range,
+                        last_error,
+                    )
+
+                    alternative_rates = mt5.copy_rates_from(
+                        symbol,
+                        timeframe,
+                        requested_end,
+                        5000,
+                    )
+
+                    alternative_error = MarketDataBroker._last_error()
+
+                    alternative_count = (
+                        len(alternative_rates)
+                        if alternative_rates is not None
+                        else None
+                    )
+
+                    in_range_count = 0
+                    first_alternative = None
+                    last_alternative = None
+
+                    if alternative_rates is not None and alternative_count:
+                        first_alternative = MarketDataBroker._describe_candle(
+                            alternative_rates[0]
+                        )
+                        last_alternative = MarketDataBroker._describe_candle(
+                            alternative_rates[-1]
+                        )
+
+                        alternative_dtype_names = getattr(
+                            getattr(alternative_rates, "dtype", None),
+                            "names",
+                            None,
+                        )
+
+                        if (
+                            alternative_dtype_names
+                            and "time" in alternative_dtype_names
+                        ):
+                            alternative_timestamps = alternative_rates["time"]
+
+                            alternative_mask = (
+                                (alternative_timestamps >= requested_start.timestamp())
+                                & (alternative_timestamps < requested_end.timestamp())
+                                & (alternative_timestamps > 0)
+                            )
+
+                            in_range_count = int(alternative_mask.sum())
+
+                    _diagnostic_logger.info(
+                        "ALTERNATIVE RESULT | symbol=%s | timeframe=%s | "
+                        "requested_start=%s | requested_end=%s | "
+                        "requested_count=%s | returned_count=%s | "
+                        "in_range_count=%s | first=%s | last=%s | "
+                        "error=%s",
+                        symbol,
+                        timeframe,
+                        requested_start.isoformat(),
+                        requested_end.isoformat(),
+                        5000,
+                        alternative_count,
+                        in_range_count,
+                        first_alternative,
+                        last_alternative,
+                        alternative_error,
+                    )
+
+                except Exception:
+                    _diagnostic_logger.exception(
+                        "BTC historical diagnostic failed | "
+                        "symbol=%s | timeframe=%s | start=%s | end=%s",
+                        symbol,
+                        timeframe,
+                        requested_start.isoformat(),
+                        requested_end.isoformat(),
+                    )
+
             # -----------------------------------------------------
             # TEMPORARY DIAGNOSTIC ONLY
             #

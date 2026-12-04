@@ -23,6 +23,8 @@ from sqlalchemy.orm import joinedload
 from app.database.models.historical_candle import HistoricalCandle
 from app.database.models.symbol import Symbol
 from app.market_data.session_calendar import (
+    has_reference_session_calendar,
+    is_extended_scheduled_market_closure,
     is_us_stocks_asset_class,
     us_equity_session_overlaps,
 )
@@ -252,6 +254,21 @@ class HistoricalCoverage:
         if first_timestamp is None:
             return False
 
+        normalized_asset_class = (
+            str(getattr(self.asset_class, "value", self.asset_class) or "")
+            .strip()
+            .upper()
+        )
+
+        # Crypto instruments trade continuously. Do not treat
+        # missing weekend candles as a market closure.
+        if (
+            not normalized_asset_class
+            or "CRYPTO" in normalized_asset_class
+            or "DIGITAL" in normalized_asset_class
+        ):
+            return False
+
         if first_timestamp.weekday() != 0:
             return False
 
@@ -278,15 +295,18 @@ class HistoricalCoverage:
         """
         Recognize a narrowly defined New Year's Day market closure.
 
-        This exception applies only when:
-            - the expected first candle falls on January 1;
-            - the requested range starts on that same date;
-            - the first available candle is on January 2;
-            - the first available candle appears within six hours
-              of January 2 beginning; and
-            - the instrument is identified as non-crypto.
+        Supported patterns:
+            - requested range starts on January 1 and data resumes
+              on January 2; or
+            - requested range starts on Sunday, December 31 (UTC),
+              and data resumes on January 2.
 
-        It does not excuse missing candles later in the requested range.
+        In both cases, the first available candle must appear within
+        six hours of January 2 beginning, and the instrument must be
+        identified as non-crypto.
+
+        This exception does not excuse missing candles later in the
+        requested range.
         """
 
         first_timestamp = self.range_first_timestamp
@@ -305,24 +325,51 @@ class HistoricalCoverage:
         ):
             return False
 
+        # Use the reference trading calendar for supported asset
+        # classes to recognize extended New Year's market closures.
+        if has_reference_session_calendar(self.asset_class):
+            return is_extended_scheduled_market_closure(
+                self.requested_start,
+                first_timestamp,
+                self.asset_class,
+                min_closure=(HistoricalMarketDataLoader.DEFAULT_MAX_INTERNAL_GAP),
+                max_closure=(
+                    HistoricalMarketDataLoader.DEFAULT_MAX_WEEKEND_CLOSURE_GAP
+                ),
+                reopen_grace=(HistoricalMarketDataLoader.DEFAULT_WEEKEND_REOPEN_GRACE),
+            )
+
         expected_date = self.expected_first_candle.date()
+        requested_date = self.requested_start.date()
+        first_date = first_timestamp.date()
 
-        if (expected_date.month, expected_date.day) != (1, 1):
+        standard_new_years_start = (
+            expected_date.month == 1
+            and expected_date.day == 1
+            and requested_date == expected_date
+            and first_date == expected_date + timedelta(days=1)
+        )
+
+        utc_weekend_new_years_start = (
+            expected_date.month == 12
+            and expected_date.day == 31
+            and requested_date == expected_date
+            and self.requested_start.weekday() == 6
+            and first_date == expected_date + timedelta(days=2)
+        )
+
+        if not (standard_new_years_start or utc_weekend_new_years_start):
             return False
 
-        if self.requested_start.date() != expected_date:
-            return False
-
-        if first_timestamp.date() != expected_date + timedelta(days=1):
-            return False
-
-        next_day_start = datetime.combine(
-            first_timestamp.date(),
+        new_years_day_resume = datetime.combine(
+            first_date,
             datetime.min.time(),
             tzinfo=first_timestamp.tzinfo,
         )
 
-        return timedelta(0) <= first_timestamp - next_day_start <= timedelta(hours=6)
+        return (
+            timedelta(0) <= first_timestamp - new_years_day_resume <= timedelta(hours=6)
+        )
 
     def _terminal_weekend_closure_is_valid(self) -> bool:
         """
@@ -342,6 +389,21 @@ class HistoricalCoverage:
         last_timestamp = self.range_last_timestamp
 
         if last_timestamp is None:
+            return False
+
+        normalized_asset_class = (
+            str(getattr(self.asset_class, "value", self.asset_class) or "")
+            .strip()
+            .upper()
+        )
+
+        # Crypto instruments trade continuously and must not
+        # receive a financial-market weekend closure exception.
+        if (
+            not normalized_asset_class
+            or "CRYPTO" in normalized_asset_class
+            or "DIGITAL" in normalized_asset_class
+        ):
             return False
 
         if last_timestamp.weekday() != 4:
@@ -640,13 +702,15 @@ class HistoricalMarketDataLoader:
                     HistoricalCandle.symbol_id.label("symbol_id"),
                     HistoricalCandle.timeframe.label("timeframe"),
                     HistoricalCandle.timestamp.label("timestamp"),
-                    func.row_number().over(
+                    func.row_number()
+                    .over(
                         partition_by=(
                             HistoricalCandle.symbol_id,
                             HistoricalCandle.timeframe,
                         ),
                         order_by=HistoricalCandle.timestamp.desc(),
-                    ).label("warmup_rank"),
+                    )
+                    .label("warmup_rank"),
                 )
                 .join(HistoricalCandle.symbol)
                 .where(func.upper(Symbol.name).in_(symbols))
@@ -661,17 +725,13 @@ class HistoricalMarketDataLoader:
                 .join(
                     warmup_ranked,
                     and_(
-                        HistoricalCandle.symbol_id
-                        == warmup_ranked.c.symbol_id,
-                        HistoricalCandle.timeframe
-                        == warmup_ranked.c.timeframe,
-                        HistoricalCandle.timestamp
-                        == warmup_ranked.c.timestamp,
+                        HistoricalCandle.symbol_id == warmup_ranked.c.symbol_id,
+                        HistoricalCandle.timeframe == warmup_ranked.c.timeframe,
+                        HistoricalCandle.timestamp == warmup_ranked.c.timestamp,
                     ),
                 )
                 .where(
-                    warmup_ranked.c.warmup_rank
-                    <= self.DEFAULT_WARMUP_CANDLE_COUNT,
+                    warmup_ranked.c.warmup_rank <= self.DEFAULT_WARMUP_CANDLE_COUNT,
                 )
                 .order_by(
                     HistoricalCandle.timestamp.asc(),
@@ -790,16 +850,10 @@ class HistoricalMarketDataLoader:
             if start <= timestamp < end:
                 state["candles"] += 1
 
-                if (
-                    state["range_first"] is None
-                    or timestamp < state["range_first"]
-                ):
+                if state["range_first"] is None or timestamp < state["range_first"]:
                     state["range_first"] = timestamp
 
-                if (
-                    state["range_last"] is None
-                    or timestamp > state["range_last"]
-                ):
+                if state["range_last"] is None or timestamp > state["range_last"]:
                     state["range_last"] = timestamp
 
                 state["timestamps"].append(timestamp)
@@ -1115,12 +1169,38 @@ class HistoricalMarketDataLoader:
                 previous = current
                 continue
 
-            # Extended Friday/weekend closures are handled separately
-            # from unexplained data holes.
-            if self._is_extended_weekend_closure(
-                missing_start=missing_start,
-                missing_end=missing_end,
-            ):
+            # Use the reference trading calendar for supported
+            # asset classes. Other asset classes retain the existing
+            # conservative Friday/weekend recognition.
+            if has_reference_session_calendar(asset_class):
+                is_market_closure = is_extended_scheduled_market_closure(
+                    missing_start,
+                    missing_end,
+                    asset_class,
+                    min_closure=self._max_internal_gap,
+                    max_closure=self.DEFAULT_MAX_WEEKEND_CLOSURE_GAP,
+                    reopen_grace=self.DEFAULT_WEEKEND_REOPEN_GRACE,
+                )
+            else:
+                normalized_asset_class = (
+                    str(getattr(asset_class, "value", asset_class) or "")
+                    .strip()
+                    .upper()
+                )
+
+                if (
+                    not normalized_asset_class
+                    or "CRYPTO" in normalized_asset_class
+                    or "DIGITAL" in normalized_asset_class
+                ):
+                    is_market_closure = False
+                else:
+                    is_market_closure = self._is_extended_weekend_closure(
+                        missing_start=missing_start,
+                        missing_end=missing_end,
+                    )
+
+            if is_market_closure:
                 logger.info(
                     "Historical market-closure gap tolerated: "
                     "symbol=%s timeframe=%s "
@@ -1470,9 +1550,7 @@ class HistoricalMarketDataLoader:
             # ----------------------------------------------------------
 
             if item.internal_gaps:
-                gapped_pairs.append(
-                    f"{pair} ({self._format_gaps(item.internal_gaps)})"
-                )
+                gapped_pairs.append(f"{pair} ({self._format_gaps(item.internal_gaps)})")
 
         # --------------------------------------------------------------
         # Missing datasets.
@@ -1594,9 +1672,7 @@ class HistoricalMarketDataLoader:
         )
 
         normalized_timeframe = (
-            timeframe
-            if timeframe is not None
-            else str(row.timeframe).strip().upper()
+            timeframe if timeframe is not None else str(row.timeframe).strip().upper()
         )
 
         normalized_timestamp = (

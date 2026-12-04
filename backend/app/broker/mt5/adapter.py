@@ -845,30 +845,19 @@ class MT5Adapter(BrokerAdapter):
     async def modify_position(
         self,
         position_id: int,
-        stop_loss: float | None = None,
-        take_profit: float | None = None,
+        sl: float | None = None,
+        tp: float | None = None,
     ):
-        """
-        Modify SL/TP on an existing position.
-        """
-        if stop_loss is None and take_profit is None:
-            raise BrokerPositionError(
-                "At least one of stop_loss or " "take_profit must be provided."
-            )
-        payload: dict[str, float] = {}
-        if stop_loss is not None:
-            payload["sl"] = float(stop_loss)
-        if take_profit is not None:
-            payload["tp"] = float(take_profit)
-        try:
-            return await self.client.patch(
-                f"/positions/{position_id}",
-                payload,
-            )
-        except RuntimeError as exc:
-            raise BrokerPositionError(
-                f"Failed to modify MT5 position {position_id}: {exc}"
-            ) from exc
+        if sl is None and tp is None:
+            raise ValueError("At least one of sl or tp must be provided")
+
+        payload = {}
+        if sl is not None:
+            payload["sl"] = float(sl)
+        if tp is not None:
+            payload["tp"] = float(tp)
+
+        return await self.client.patch(f"/positions/{position_id}", payload)
 
     async def close_position(
         self,
