@@ -30,6 +30,7 @@ from .market import BacktestMarketData
 from .market_data_view import BacktestMarketDataView
 from .orchestration import BacktestOrchestrator
 from .orchestration import BacktestRiskConfiguration
+from .orchestration import BacktestFTMOConfiguration
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,12 @@ BacktestMarketDataLoader = Callable[
 RiskConfigFactory = Callable[
     [BacktestConfig],
     RiskConfig | Awaitable[RiskConfig],
+]
+
+
+FTMOConfigurationFactory = Callable[
+    [BacktestConfig],
+    BacktestFTMOConfiguration | None | Awaitable[BacktestFTMOConfiguration | None],
 ]
 
 
@@ -188,6 +195,8 @@ class BacktestComposition:
     selected_symbols_factory: SelectedSymbolsFactory
 
     historical_data_backfill: HistoricalDataBackfill | None = None
+
+    ftmo_configuration_factory: FTMOConfigurationFactory | None = None
 
     # ==================================================================
     # BUILD
@@ -668,6 +677,27 @@ class BacktestComposition:
             )
 
             # ==========================================================
+            # 14A. Resolve optional FTMO protection configuration
+            # ==============================================================
+
+            ftmo_configuration = None
+
+            if self.ftmo_configuration_factory is not None:
+                ftmo_configuration = await self._resolve(
+                    self.ftmo_configuration_factory,
+                    resolved_config,
+                )
+
+                if ftmo_configuration is not None and not isinstance(
+                    ftmo_configuration,
+                    BacktestFTMOConfiguration,
+                ):
+                    raise TypeError(
+                        "ftmo_configuration_factory must return "
+                        "BacktestFTMOConfiguration or None."
+                    )
+
+            # ==========================================================
             # 15. Create isolated real RiskEngine
             # ==============================================================
 
@@ -694,6 +724,7 @@ class BacktestComposition:
                 strategy_ids=tuple(
                     created_strategy_ids,
                 ),
+                ftmo_configuration=ftmo_configuration,
             )
 
             # ==========================================================

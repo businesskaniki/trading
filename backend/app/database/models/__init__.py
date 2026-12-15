@@ -16,3 +16,4 @@ from .historical_candle import HistoricalCandle
 from .backtest_job import BacktestJob
 from .risk_profile import RiskProfile
 from .position_management_config import PositionManagementConfig
+from .ftmo_challenge import FTMOChallengeState

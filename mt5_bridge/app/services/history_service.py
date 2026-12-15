@@ -82,6 +82,21 @@ class HistoryService:
                     "entry",
                     None,
                 ),
+                "fee": getattr(
+                    deal,
+                    "fee",
+                    0.0,
+                ),
+                "type": getattr(
+                    deal,
+                    "type",
+                    None,
+                ),
+                "time_msc": getattr(
+                    deal,
+                    "time_msc",
+                    None,
+                ),
             }
             for deal in deals
         ]
@@ -91,9 +106,7 @@ class HistoryService:
         position_id: int,
     ):
 
-        deals = self.broker.deals_by_position(
-            position_id
-        )
+        deals = self.broker.deals_by_position(position_id)
 
         if deals is None:
             return []
@@ -118,6 +131,21 @@ class HistoryService:
                 "entry": getattr(
                     deal,
                     "entry",
+                    None,
+                ),
+                "fee": getattr(
+                    deal,
+                    "fee",
+                    0.0,
+                ),
+                "type": getattr(
+                    deal,
+                    "type",
+                    None,
+                ),
+                "time_msc": getattr(
+                    deal,
+                    "time_msc",
                     None,
                 ),
             }

@@ -354,18 +354,20 @@ const dashboardSlice = createSlice({
     builder
       .addCase(fetchBrokerAccount.pending, (state) => {
         state.loading = true;
+        state.brokerAccountError = null;
       })
 
       .addCase(fetchBrokerAccount.fulfilled, (state, action) => {
         state.loading = false;
 
         state.brokerAccount = action.payload ?? null;
+        state.brokerAccountError = null;
       })
 
       .addCase(fetchBrokerAccount.rejected, (state, action) => {
         state.loading = false;
 
-        state.error =
+        state.brokerAccountError =
           action.payload ||
           action.error?.message ||
           "Failed to load broker account.";

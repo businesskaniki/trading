@@ -6,6 +6,8 @@ import { fetchAccounts } from "../../../redux/dashboard/accounts/accountsThunks"
 import {
   fetchRiskProfile,
   updateRiskProfile,
+  fetchFtmoChallenge,
+  configureFtmoChallenge,
 } from "../../../redux/dashboard/riskThunks";
 
 import "../../../css/risk.css";
@@ -129,36 +131,90 @@ const createFormFromProfile = (profile) => {
     values[field.key] = Boolean(profile[field.key]);
   });
 
+  values.ftmo_protection_enabled = Boolean(profile.ftmo_protection_enabled);
+
   return values;
 };
 
 const RiskManagement = () => {
   const dispatch = useDispatch();
 
-  const { accounts = [] } = useSelector((state) => state.accounts);
-
-  const { profile, loading, saving, saved, error } = useSelector(
-    (state) => state.risk,
+  const { accounts = [], selectedAccount } = useSelector(
+    (state) => state.accounts,
   );
+
+  const {
+    profile,
+    loading,
+    saving,
+    saved,
+    error,
+    ftmoChallenge,
+    ftmoChallengeAccountId,
+    ftmoChallengeLoading,
+    ftmoChallengeSaving,
+    ftmoChallengeError,
+    ftmoChallengeSaved,
+  } = useSelector((state) => state.risk);
 
   const [accountId, setAccountId] = useState("");
   const [form, setForm] = useState({});
+  const [ftmoInitialCapital, setFtmoInitialCapital] = useState("");
+  const [ftmoPhase, setFtmoPhase] = useState("CHALLENGE");
+
+  const selectedTradingAccount = accounts.find(
+    (account) => String(account.id) === String(accountId),
+  );
+
+  const challengeBelongsToSelectedAccount =
+    Boolean(accountId) && String(ftmoChallengeAccountId) === String(accountId);
+
+  const challengeConfigured =
+    challengeBelongsToSelectedAccount && Boolean(ftmoChallenge);
+
+  // ----------------------------------------------------------
+  // Load accounts
+  // ----------------------------------------------------------
 
   useEffect(() => {
     dispatch(fetchAccounts());
   }, [dispatch]);
 
+  // ----------------------------------------------------------
+  // Default to the globally selected account.
+  // Otherwise prefer a connected account.
+  // ----------------------------------------------------------
+
   useEffect(() => {
     if (!accountId && accounts.length > 0) {
-      setAccountId(accounts[0].id);
+      const preferredAccount =
+        accounts.find(
+          (account) => String(account.id) === String(selectedAccount?.id),
+        ) ||
+        accounts.find((account) => account.status === "CONNECTED") ||
+        accounts[0];
+
+      setAccountId(preferredAccount.id);
     }
-  }, [accounts, accountId]);
+  }, [accounts, selectedAccount, accountId]);
+
+  // ----------------------------------------------------------
+  // Load account-specific risk and FTMO configuration
+  // ----------------------------------------------------------
 
   useEffect(() => {
     if (accountId) {
       dispatch(fetchRiskProfile(accountId));
+      dispatch(fetchFtmoChallenge(accountId));
+
+      setFtmoInitialCapital("");
+      setFtmoPhase("CHALLENGE");
     }
   }, [dispatch, accountId]);
+
+  // ----------------------------------------------------------
+  // Populate general risk form
+  // ----------------------------------------------------------
 
   useEffect(() => {
     if (profile) {
@@ -166,12 +222,60 @@ const RiskManagement = () => {
     }
   }, [profile]);
 
+  // ----------------------------------------------------------
+  // Populate FTMO setup fields from saved configuration
+  // ----------------------------------------------------------
+
+  useEffect(() => {
+    if (!challengeBelongsToSelectedAccount || !ftmoChallenge) {
+      return;
+    }
+
+    setFtmoInitialCapital(String(ftmoChallenge.initial_capital ?? ""));
+    setFtmoPhase(ftmoChallenge.phase || "CHALLENGE");
+  }, [challengeBelongsToSelectedAccount, ftmoChallenge]);
+
+  // ----------------------------------------------------------
+  // Update general risk form fields
+  // ----------------------------------------------------------
+
   const updateField = (key, value) => {
     setForm((current) => ({
       ...current,
       [key]: value,
     }));
   };
+
+  // ----------------------------------------------------------
+  // FTMO protection toggle with immediate persistence
+  // ----------------------------------------------------------
+
+  const handleFtmoProtectionChange = async (enabled) => {
+    if (!accountId || !profile || saving) {
+      return;
+    }
+
+    const previousValue = Boolean(form.ftmo_protection_enabled);
+
+    updateField("ftmo_protection_enabled", enabled);
+
+    try {
+      await dispatch(
+        updateRiskProfile({
+          accountId,
+          data: {
+            ftmo_protection_enabled: enabled,
+          },
+        }),
+      ).unwrap();
+    } catch {
+      updateField("ftmo_protection_enabled", previousValue);
+    }
+  };
+
+  // ----------------------------------------------------------
+  // Save general risk settings
+  // ----------------------------------------------------------
 
   const submit = (event) => {
     event.preventDefault();
@@ -196,12 +300,65 @@ const RiskManagement = () => {
       data[field.key] = Boolean(form[field.key]);
     }
 
+    data.ftmo_protection_enabled = Boolean(form.ftmo_protection_enabled);
+
     dispatch(
       updateRiskProfile({
         accountId,
         data,
       }),
     );
+  };
+
+  // ----------------------------------------------------------
+  // Configure FTMO challenge baseline
+  // ----------------------------------------------------------
+
+  const submitFtmoChallenge = () => {
+    if (!accountId || challengeConfigured || ftmoChallengeSaving) {
+      return;
+    }
+
+    const initialCapital = Number(ftmoInitialCapital);
+
+    if (!Number.isFinite(initialCapital) || initialCapital <= 0) {
+      return;
+    }
+
+    if (!["CHALLENGE", "VERIFICATION"].includes(ftmoPhase)) {
+      return;
+    }
+
+    dispatch(
+      configureFtmoChallenge({
+        accountId,
+        data: {
+          initial_capital: initialCapital,
+          phase: ftmoPhase,
+        },
+      }),
+    );
+  };
+
+  const formatCapital = (value) => {
+    const currency =
+      selectedTradingAccount?.currency ||
+      selectedTradingAccount?.currency_code ||
+      "";
+
+    const amount = Number(value);
+
+    if (!Number.isFinite(amount)) {
+      return String(value ?? "");
+    }
+
+    return `${currency ? `${currency} ` : ""}${amount.toLocaleString(
+      undefined,
+      {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      },
+    )}`;
   };
 
   return (
@@ -338,6 +495,197 @@ const RiskManagement = () => {
                   </label>
                 ))}
             </div>
+          </section>
+
+          {/* FTMO CHALLENGE SETUP */}
+
+          <section>
+            <h2>FTMO Challenge Setup</h2>
+
+            <p>
+              Configure the original capital and current phase of this FTMO
+              2-Step Swing account. The original capital is stored as a
+              permanent baseline and is not inferred from the current account
+              balance.
+            </p>
+
+            {ftmoChallengeLoading && (
+              <div className="risk-empty">
+                Loading FTMO challenge configuration...
+              </div>
+            )}
+
+            {ftmoChallengeError && (
+              <div className="dashboard-error">{ftmoChallengeError}</div>
+            )}
+
+            {!ftmoChallengeLoading &&
+              challengeBelongsToSelectedAccount &&
+              !ftmoChallenge && (
+                <div className="risk-form__grid">
+                  <label>
+                    Original challenge capital
+                    <input
+                      type="number"
+                      required
+                      min="0.01"
+                      step="0.01"
+                      value={ftmoInitialCapital}
+                      disabled={ftmoChallengeSaving}
+                      placeholder="e.g. 50000"
+                      onChange={(event) =>
+                        setFtmoInitialCapital(event.target.value)
+                      }
+                    />
+                  </label>
+
+                  <label>
+                    Challenge phase
+                    <select
+                      value={ftmoPhase}
+                      disabled={ftmoChallengeSaving}
+                      onChange={(event) => setFtmoPhase(event.target.value)}
+                    >
+                      <option value="CHALLENGE">Challenge</option>
+                      <option value="VERIFICATION">Verification</option>
+                    </select>
+                  </label>
+
+                  <div>
+                    <button
+                      type="button"
+                      disabled={
+                        ftmoChallengeSaving ||
+                        !Number.isFinite(Number(ftmoInitialCapital)) ||
+                        Number(ftmoInitialCapital) <= 0
+                      }
+                      onClick={submitFtmoChallenge}
+                    >
+                      {ftmoChallengeSaving
+                        ? "Saving challenge..."
+                        : "Save challenge configuration"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {challengeConfigured && (
+              <div className="risk-form__grid">
+                <label>
+                  Original challenge capital
+                  <input
+                    type="text"
+                    value={formatCapital(ftmoChallenge.initial_capital)}
+                    disabled
+                    readOnly
+                  />
+                </label>
+
+                <label>
+                  Challenge phase
+                  <input
+                    type="text"
+                    value={ftmoChallenge.phase}
+                    disabled
+                    readOnly
+                  />
+                </label>
+
+                <label>
+                  Challenge status
+                  <input
+                    type="text"
+                    value={ftmoChallenge.challenge_status}
+                    disabled
+                    readOnly
+                  />
+                </label>
+
+                <label>
+                  Trading days completed
+                  <input
+                    type="text"
+                    value={String(ftmoChallenge.trading_days_count ?? 0)}
+                    disabled
+                    readOnly
+                  />
+                </label>
+
+                <label>
+                  Protection lock status
+                  <input
+                    type="text"
+                    value={
+                      ftmoChallenge.trading_locked ? "LOCKED" : "NOT LOCKED"
+                    }
+                    disabled
+                    readOnly
+                  />
+                </label>
+              </div>
+            )}
+
+            {ftmoChallengeSaved && (
+              <p className="risk-form__hint">
+                FTMO challenge configuration saved.
+              </p>
+            )}
+
+            {challengeConfigured && (
+              <p className="risk-form__hint">
+                The original capital and initial phase are fixed for this
+                challenge. They cannot be overwritten through this setup form.
+              </p>
+            )}
+
+            {!ftmoChallengeLoading && !challengeBelongsToSelectedAccount && (
+              <p className="risk-form__hint">
+                Waiting for the selected account's FTMO configuration.
+              </p>
+            )}
+          </section>
+
+          {/* FTMO CHALLENGE PROTECTION */}
+
+          <section>
+            <h2>FTMO Challenge Protection</h2>
+
+            <p>
+              Optional account-specific protection for the FTMO 2-Step Swing
+              challenge. This setting operates independently of general AQE risk
+              management.
+            </p>
+
+            <div className="risk-form__toggles">
+              <label className="risk-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.ftmo_protection_enabled)}
+                  disabled={
+                    saving ||
+                    ftmoChallengeLoading ||
+                    (!challengeConfigured && !form.ftmo_protection_enabled)
+                  }
+                  onChange={(event) =>
+                    handleFtmoProtectionChange(event.target.checked)
+                  }
+                />
+                Enable FTMO 2-Step Swing protection
+              </label>
+            </div>
+
+            {!challengeConfigured && (
+              <p className="risk-form__hint">
+                Configure the original challenge capital and phase before
+                enabling FTMO protection.
+              </p>
+            )}
+
+            <p className="risk-form__hint">
+              The setting is saved per trading account. Live FTMO execution
+              enforcement is still being implemented; enabling this setting does
+              not yet activate execution protection.
+            </p>
           </section>
 
           <section>

@@ -33,6 +33,14 @@ from app.repositories.trading_account_repository import (
 )
 from app.services.historical_data_service import HistoricalDataService
 from app.services.mt5_bridge_service import MT5BridgeService
+from backtesting.orchestration import BacktestFTMOConfiguration
+
+from app.repositories.ftmo_challenge_repository import (
+    FTMOChallengeRepository,
+)
+from app.repositories.risk_profile_repository import (
+    RiskProfileRepository,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -785,6 +793,78 @@ def create_risk_config(
     )
 
 
+async def resolve_ftmo_configuration(
+    config: BacktestConfig,
+) -> BacktestFTMOConfiguration | None:
+    """
+    Resolve the account's active FTMO configuration for backtesting.
+
+    FTMO disabled:
+        Return None, preserving ordinary backtest behavior.
+
+    FTMO enabled:
+        Require an owned MT5 account and an assigned FTMO challenge.
+    """
+
+    account_id = config.account_id
+    user_id = config.user_id
+
+    if account_id is None or user_id is None:
+        raise ValueError(
+            "Account ID and authenticated user ID are required "
+            "for FTMO backtest configuration."
+        )
+
+    async with SessionLocal() as db:
+        account_repository = TradingAccountRepository(db)
+
+        account = await account_repository.get_by_id_and_user(
+            account_id=account_id,
+            user_id=user_id,
+        )
+
+        if account is None:
+            raise ValueError(
+                "Trading account was not found for FTMO backtesting."
+            )
+
+        profile_repository = RiskProfileRepository(db)
+
+        profile = await profile_repository.get_by_account(
+            account_id,
+        )
+
+        if profile is None or not profile.ftmo_protection_enabled:
+            return None
+
+        broker = str(
+            getattr(account.broker, "value", account.broker)
+        ).upper()
+
+        if broker != "MT5":
+            raise ValueError(
+                "FTMO backtesting requires an MT5 trading account."
+            )
+
+        challenge_repository = FTMOChallengeRepository(db)
+
+        state = await challenge_repository.get_by_phase_account(
+            account_id,
+        )
+
+        if state is None:
+            raise ValueError(
+                "FTMO protection is enabled, but no FTMO challenge "
+                "is assigned to this active phase account."
+            )
+
+        return BacktestFTMOConfiguration(
+            initial_capital=state.initial_capital,
+            phase=state.phase,
+        )
+
+
+
 # ======================================================================
 # COMPOSITION
 # ======================================================================
@@ -817,6 +897,7 @@ def create_backtest_composition() -> BacktestComposition:
         risk_config_factory=create_risk_config,
         selected_symbols_factory=create_selected_symbols,
         account_leverage_factory=resolve_account_leverage,
+        ftmo_configuration_factory=resolve_ftmo_configuration,
     )
 
 

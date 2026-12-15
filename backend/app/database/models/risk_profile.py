@@ -161,6 +161,14 @@ class RiskProfile(UUIDMixin, TimestampMixin, Base):
         nullable=False,
     )
 
+        # Optional FTMO challenge protection
+    ftmo_protection_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+
     # Trade protection
     require_stop_loss: Mapped[bool] = mapped_column(
         Boolean,

@@ -18,7 +18,6 @@ from .orchestration import (
     BacktestOrchestrator,
 )
 
-
 BacktestOrchestratorFactory = Callable[
     [BacktestConfig],
     BacktestOrchestrator | Awaitable[BacktestOrchestrator],
@@ -202,9 +201,7 @@ class BacktestService:
 
         async with self._lock:
             if backtest_id in self._runs:
-                raise RuntimeError(
-                    f"Backtest {backtest_id} is already registered."
-                )
+                raise RuntimeError(f"Backtest {backtest_id} is already registered.")
 
             self._runs[backtest_id] = managed
 
@@ -228,14 +225,10 @@ class BacktestService:
             managed = self._runs.get(backtest_id)
 
             if managed is None:
-                raise KeyError(
-                    f"Backtest {backtest_id} was not found."
-                )
+                raise KeyError(f"Backtest {backtest_id} was not found.")
 
             if managed.task is not None and not managed.task.done():
-                raise RuntimeError(
-                    f"Backtest {backtest_id} is already running."
-                )
+                raise RuntimeError(f"Backtest {backtest_id} is already running.")
 
             if managed.status != BacktestStatus.CREATED:
                 raise RuntimeError(
@@ -270,9 +263,7 @@ class BacktestService:
 
         if managed.task is None or managed.task.done():
             if managed.status == BacktestStatus.CREATED:
-                raise RuntimeError(
-                    f"Backtest {backtest_id} has not been started."
-                )
+                raise RuntimeError(f"Backtest {backtest_id} has not been started.")
 
             return self.snapshot(backtest_id)
 
@@ -313,16 +304,12 @@ class BacktestService:
 
         runs.sort(
             key=lambda item: (
-                item.engine.run.started_at
-                or datetime.min.replace(tzinfo=timezone.utc)
+                item.engine.run.started_at or datetime.min.replace(tzinfo=timezone.utc)
             ),
             reverse=True,
         )
 
-        return [
-            self._snapshot(managed)
-            for managed in runs
-        ]
+        return [self._snapshot(managed) for managed in runs]
 
     # ==================================================================
     # REMOVE
@@ -342,14 +329,10 @@ class BacktestService:
             managed = self._runs.get(backtest_id)
 
             if managed is None:
-                raise KeyError(
-                    f"Backtest {backtest_id} was not found."
-                )
+                raise KeyError(f"Backtest {backtest_id} was not found.")
 
             if managed.task is not None and not managed.task.done():
-                raise RuntimeError(
-                    f"Backtest {backtest_id} is still running."
-                )
+                raise RuntimeError(f"Backtest {backtest_id} is still running.")
 
             self._runs.pop(
                 backtest_id,
@@ -384,11 +367,7 @@ class BacktestService:
         for managed in running:
             managed.engine.stop()
 
-        tasks = [
-            managed.task
-            for managed in running
-            if managed.task is not None
-        ]
+        tasks = [managed.task for managed in running if managed.task is not None]
 
         if tasks:
             await asyncio.gather(
@@ -414,9 +393,7 @@ class BacktestService:
         managed = self._runs.get(backtest_id)
 
         if managed is None:
-            raise KeyError(
-                f"Backtest {backtest_id} was not found."
-            )
+            raise KeyError(f"Backtest {backtest_id} was not found.")
 
         return self._snapshot(managed)
 
@@ -482,8 +459,7 @@ class BacktestService:
             BacktestOrchestrator,
         ):
             raise TypeError(
-                "Backtest orchestrator factory must return "
-                "BacktestOrchestrator."
+                "Backtest orchestrator factory must return " "BacktestOrchestrator."
             )
 
         return result
@@ -504,9 +480,7 @@ class BacktestService:
             managed = self._runs.get(backtest_id)
 
         if managed is None:
-            raise KeyError(
-                f"Backtest {backtest_id} was not found."
-            )
+            raise KeyError(f"Backtest {backtest_id} was not found.")
 
         return managed
 
@@ -717,6 +691,24 @@ class BacktestService:
         """
 
         serialized: dict[str, Any] = {
+            "ftmo_enabled": result.ftmo_enabled,
+            "ftmo_phase": result.ftmo_phase,
+            "ftmo_status": result.ftmo_status,
+            "ftmo_trading_days": result.ftmo_trading_days,
+            "ftmo_minimum_trading_days": result.ftmo_minimum_trading_days,
+            "ftmo_lock_reason": result.ftmo_lock_reason,
+            "ftmo_profit_target_percent": cls._serialize_value(
+                result.ftmo_profit_target_percent,
+            ),
+            "ftmo_profit_target": cls._serialize_value(
+                result.ftmo_profit_target,
+            ),
+            "ftmo_balance": cls._serialize_value(
+                result.ftmo_balance,
+            ),
+            "ftmo_equity": cls._serialize_value(
+                result.ftmo_equity,
+            ),
             "signals_received": result.signals_received,
             "risk_evaluations": result.risk_evaluations,
             "approved_decisions": result.approved_decisions,
@@ -824,16 +816,10 @@ class BacktestService:
             )
 
         if isinstance(value, Mapping):
-            return {
-                str(key): cls._serialize_value(item)
-                for key, item in value.items()
-            }
+            return {str(key): cls._serialize_value(item) for key, item in value.items()}
 
         if isinstance(value, (list, tuple, set, frozenset)):
-            return [
-                cls._serialize_value(item)
-                for item in value
-            ]
+            return [cls._serialize_value(item) for item in value]
 
         if isinstance(
             value,

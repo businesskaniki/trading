@@ -155,17 +155,22 @@ const accountsSlice = createSlice({
         // --------------------------------------------------------------
         // Preserve the current selection when possible.
         //
-        // If there is no selected account, automatically select
-        // the first available trading account.
+        // If the current selection is missing or no longer exists,
+        // prefer a connected account before falling back to the first
+        // available trading account.
         // --------------------------------------------------------------
 
         if (
           !state.selectedAccount ||
           !state.accounts.some(
-            (account) => account.id === state.selectedAccount.id,
+            (account) =>
+              String(account.id) === String(state.selectedAccount.id),
           )
         ) {
-          state.selectedAccount = state.accounts[0] || null;
+          state.selectedAccount =
+            state.accounts.find((account) => account.status === "CONNECTED") ||
+            state.accounts[0] ||
+            null;
         }
 
         state.lastUpdated = new Date().toISOString();
@@ -388,9 +393,7 @@ const accountsSlice = createSlice({
           state.accounts[index] = connectedAccount;
         }
 
-        if (state.selectedAccount?.id === connectedAccount?.id) {
-          state.selectedAccount = connectedAccount;
-        }
+        state.selectedAccount = connectedAccount;
 
         state.lastUpdated = new Date().toISOString();
       })
@@ -485,12 +488,15 @@ const accountsSlice = createSlice({
         );
 
         // ------------------------------------------------------------
-        // If the deleted account was selected, automatically switch
-        // to another available account.
+        // If the deleted account was selected, prefer another
+        // connected account before falling back to the first account.
         // ------------------------------------------------------------
 
         if (state.selectedAccount?.id === deletedAccountId) {
-          state.selectedAccount = state.accounts[0] || null;
+          state.selectedAccount =
+            state.accounts.find((account) => account.status === "CONNECTED") ||
+            state.accounts[0] ||
+            null;
         }
 
         state.lastUpdated = new Date().toISOString();

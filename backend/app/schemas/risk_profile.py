@@ -43,6 +43,7 @@ class RiskProfileUpdate(BaseModel):
 
     enforce_daily_loss_limit: bool | None = None
     enforce_drawdown_limit: bool | None = None
+    ftmo_protection_enabled: bool | None = None
 
     max_open_positions: int | None = Field(
         default=None,
@@ -112,6 +113,7 @@ class RiskProfileResponse(BaseModel):
 
     max_daily_loss: Decimal
     max_drawdown: Decimal
+    ftmo_protection_enabled: bool
 
     enforce_daily_loss_limit: bool
     enforce_drawdown_limit: bool

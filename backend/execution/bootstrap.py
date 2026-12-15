@@ -24,6 +24,9 @@ from app.market_data.subscription_manager import (
 from app.repositories.trading_account_repository import (
     TradingAccountRepository,
 )
+from app.services.ftmo_protection_service import (
+    FTMOProtectionService,
+)
 from app.services.mt5_bridge_service import MT5BridgeService
 from app.services.trading_account_service import (
     TradingAccountService,
@@ -80,6 +83,7 @@ class ExecutionRuntime:
     account: RuntimeAccount
 
     broker_manager: BrokerManager
+    ftmo_protection_service: FTMOProtectionService
     bridge_service: MT5BridgeService
 
     market_data_service: MarketDataService
@@ -205,6 +209,20 @@ class ExecutionRuntimeFactory:
 
         broker_manager = BrokerManager(
             adapter=broker_adapter,
+        )
+
+        # --------------------------------------------------------------
+        # 3b. FTMO account protection service.
+        #
+        # This uses the same account-scoped BrokerManager and database
+        # session factory as the rest of the runtime. The service remains
+        # dormant when the persisted FTMO protection switch is disabled.
+        # --------------------------------------------------------------
+
+        ftmo_protection_service = FTMOProtectionService(
+            account_id=runtime_account.account_id,
+            broker_manager=broker_manager,
+            session_factory=self.session_factory,
         )
 
         # --------------------------------------------------------------
@@ -358,8 +376,6 @@ class ExecutionRuntimeFactory:
         # broker, not from a fixed formula rate.
         # --------------------------------------------------------------
 
-        
-        
         async def resolve_account_id(
             signal: TradingSignal,
         ) -> UUID:
@@ -392,24 +408,17 @@ class ExecutionRuntimeFactory:
             """
 
             async with self.session_factory() as session:
-                service = RiskProfileService(
-                    RiskProfileRepository(session)
-                )
+                service = RiskProfileService(RiskProfileRepository(session))
 
                 return await service.get_risk_config(account_id)
-        
-        
+
         live_context_factory = LiveContextFactory(
             session_factory=self.session_factory,
             broker_manager=broker_manager,
             account_id_resolver=resolve_account_id,
             position_reconciliation_service=position_reconciliation_service,
             risk_config_provider=load_account_risk_config,
-            margin_rate=(
-                None
-                if callable(margin_provider)
-                else self.paper_margin_rate
-            ),
+            margin_rate=(None if callable(margin_provider) else self.paper_margin_rate),
         )
 
         risk_context_provider = live_context_factory.create()
@@ -487,6 +496,7 @@ class ExecutionRuntimeFactory:
             context_provider=risk_context_provider,
             execution_engine=execution_engine,
             margin_provider=(margin_provider if callable(margin_provider) else None),
+            ftmo_entry_guard=ftmo_protection_service.entry_block_reason,
         )
 
         # --------------------------------------------------------------
@@ -509,6 +519,7 @@ class ExecutionRuntimeFactory:
         runtime = ExecutionRuntime(
             account=runtime_account,
             broker_manager=broker_manager,
+            ftmo_protection_service=ftmo_protection_service,
             bridge_service=bridge_service,
             market_data_service=market_data_service,
             market_data_consumer=market_data_consumer,

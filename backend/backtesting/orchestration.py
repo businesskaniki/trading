@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -76,6 +77,39 @@ class BacktestRiskConfiguration:
     """
 
     config: RiskConfig
+
+
+@dataclass(frozen=True, slots=True)
+class BacktestFTMOConfiguration:
+    """FTMO objectives and protection thresholds for one backtest."""
+
+    initial_capital: Decimal
+    phase: str
+
+    daily_early_protection_percent: Decimal = Decimal("0.035")
+    daily_loss_percent: Decimal = Decimal("0.05")
+
+    overall_early_protection_percent: Decimal = Decimal("0.085")
+    overall_loss_percent: Decimal = Decimal("0.10")
+
+    challenge_profit_target_percent: Decimal = Decimal("0.10")
+    verification_profit_target_percent: Decimal = Decimal("0.05")
+
+    minimum_trading_days: int = 4
+
+    def __post_init__(self) -> None:
+        capital = Decimal(str(self.initial_capital))
+
+        if not capital.is_finite() or capital <= Decimal("0"):
+            raise ValueError("FTMO initial capital must be positive and finite.")
+
+        if self.phase not in {"CHALLENGE", "VERIFICATION"}:
+            raise ValueError("FTMO phase must be CHALLENGE or VERIFICATION.")
+
+        if self.minimum_trading_days < 0:
+            raise ValueError("FTMO minimum trading days cannot be negative.")
+
+        object.__setattr__(self, "initial_capital", capital)
 
 
 # ======================================================================
@@ -166,6 +200,18 @@ class BacktestOrchestrationResult:
         default_factory=list,
     )
 
+    # FTMO backtest outcome.
+    ftmo_enabled: bool = False
+    ftmo_phase: str | None = None
+    ftmo_status: str = "DISABLED"
+    ftmo_trading_days: int = 0
+    ftmo_minimum_trading_days: int | None = None
+    ftmo_lock_reason: str | None = None
+    ftmo_profit_target_percent: Decimal | None = None
+    ftmo_profit_target: Decimal | None = None
+    ftmo_balance: Decimal | None = None
+    ftmo_equity: Decimal | None = None
+
 
 # ======================================================================
 # ORCHESTRATOR
@@ -189,8 +235,8 @@ class BacktestOrchestrator:
            /     |     \
           /      |      \
     Strategy A  ...  Strategy N
-          \      |      /
-           \     |     /
+               |      /
+               |     /
             TradingSignal
                 |
                 v
@@ -231,6 +277,8 @@ class BacktestOrchestrator:
         - PostgreSQL
     """
 
+    FTMO_TIMEZONE = ZoneInfo("Europe/Prague")
+
     def __init__(
         self,
         *,
@@ -239,6 +287,7 @@ class BacktestOrchestrator:
         risk_engine: RiskEngine,
         risk_configuration: BacktestRiskConfiguration,
         strategy_ids: tuple[str, ...] | list[str] | None = None,
+        ftmo_configuration: BacktestFTMOConfiguration | None = None,
     ) -> None:
         self.engine = engine
         self.strategy_manager = strategy_manager
@@ -247,17 +296,36 @@ class BacktestOrchestrator:
         self.strategy_ids = self._normalize_strategy_ids(
             strategy_ids,
         )
-        self._market_data_view: BacktestMarketDataView | None = None
-        self.result = BacktestOrchestrationResult()
+        self.ftmo_configuration = ftmo_configuration
+        self.result: BacktestOrchestrationResult = BacktestOrchestrationResult()
+
+        self._strategies_started: bool = False
         self._current_event: BacktestMarketEvent | None = None
         self._current_candle: BacktestCandle | None = None
-        self._strategies_started = False
+        self._market_data_view: BacktestMarketDataView | None = None
 
-        # Simulated daily-loss accounting. The RiskEngine expects
-        # ``daily_pnl`` to represent P&L accumulated during the current
-        # simulated calendar day, not the entire backtest lifetime.
         self._daily_pnl_date: date | None = None
-        self._day_start_realized_pnl = Decimal("0")
+        self._day_start_realized_pnl: Decimal = Decimal("0")
+
+        if ftmo_configuration is not None:
+            backtest_initial_balance = Decimal(str(engine.config.initial_balance))
+
+            if backtest_initial_balance != ftmo_configuration.initial_capital:
+                raise BacktestOrchestrationError(
+                    "Backtest initial balance must match the configured "
+                    "FTMO initial capital. "
+                    f"Backtest={backtest_initial_balance}, "
+                    f"FTMO={ftmo_configuration.initial_capital}."
+                )
+
+        self._ftmo_locked = False
+        self._ftmo_lock_reason: str | None = None
+        self._ftmo_daily_reference_date: date | None = None
+        self._ftmo_daily_start_balance: Decimal | None = None
+        self._ftmo_trading_dates: set[date] = set()
+        self._ftmo_target_pending = False
+        self._ftmo_phase_passed = False
+        self._ftmo_failed = False
 
     # ==================================================================
     # RUN
@@ -299,6 +367,19 @@ class BacktestOrchestrator:
             await self._start_strategies()
 
             await self.engine.run_backtest()
+            # BacktestEngine may close remaining positions at the end.
+            # Re-evaluate FTMO objectives after that final closure.
+            if (
+                self.ftmo_configuration is not None
+                and self.engine.run.current_time is not None
+            ):
+                self._cancel_ftmo_pending_orders(
+                    timestamp=self.engine.run.current_time,
+                )
+
+                await self._evaluate_ftmo_protection(
+                    timestamp=self.engine.run.current_time,
+                )
 
         except BaseException as exc:
             simulation_error = exc
@@ -348,6 +429,7 @@ class BacktestOrchestrator:
                     if simulation_error is None:
                         raise
 
+        self._sync_ftmo_result()
         self._sync_execution_results()
 
         return self.result
@@ -567,6 +649,16 @@ class BacktestOrchestrator:
                 event.timestamp,
             )
 
+        # Enforce FTMO protection before strategies receive this candle.
+        await self._evaluate_ftmo_protection(
+            timestamp=event.timestamp,
+        )
+
+        self._sync_ftmo_result()
+
+        if self._ftmo_locked or self._ftmo_phase_passed or self._ftmo_target_pending:
+            return
+
         market_event = self._to_strategy_market_event(
             event.candle,
         )
@@ -587,6 +679,313 @@ class BacktestOrchestrator:
             await self.handle_signal(
                 signal_event.signal,
             )
+
+    # ==================================================================
+    # FTMO BACKTEST PROTECTION
+    # ==================================================================
+
+    def _sync_ftmo_result(self) -> None:
+        """Synchronize current FTMO state into the reportable result."""
+        result = self.result
+        config = self.ftmo_configuration
+
+        if config is None:
+            result.ftmo_enabled = False
+            result.ftmo_status = "DISABLED"
+            return
+
+        if self._ftmo_failed:
+            status = "FAILED"
+        elif self._ftmo_phase_passed:
+            status = "PASSED"
+        elif self._ftmo_locked:
+            status = "PROTECTION_LOCKED"
+        elif self._ftmo_target_pending:
+            status = "TARGET_REACHED_WAITING_FOR_POSITIONS"
+        else:
+            status = "ACTIVE"
+
+        if config.phase == "CHALLENGE":
+            target_percent = config.challenge_profit_target_percent
+        else:
+            target_percent = config.verification_profit_target_percent
+
+        result.ftmo_enabled = True
+        result.ftmo_phase = config.phase
+        result.ftmo_status = status
+        result.ftmo_trading_days = len(self._ftmo_trading_dates)
+        result.ftmo_minimum_trading_days = config.minimum_trading_days
+        result.ftmo_lock_reason = self._ftmo_lock_reason
+        result.ftmo_profit_target_percent = target_percent
+        result.ftmo_profit_target = config.initial_capital * (
+            Decimal("1") + target_percent
+        )
+
+        balance = self._decimal(self.engine.portfolio.balance)
+        result.ftmo_balance = balance
+        result.ftmo_equity = balance + self._calculate_unrealized_pnl()
+
+    @classmethod
+    def _ftmo_local_date(cls, timestamp: datetime) -> date:
+        """Convert a backtest timestamp to the Prague trading date."""
+
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+
+        return timestamp.astimezone(cls.FTMO_TIMEZONE).date()
+
+    def _calculate_ftmo_daily_start_balance(
+        self,
+        trading_date: date,
+    ) -> Decimal:
+        """
+        Reconstruct the simulated account balance at Prague midnight.
+
+        The current balance includes realized P&L from positions closed
+        during the current Prague trading date. Subtracting those
+        movements reconstructs the day's starting balance.
+        """
+
+        portfolio = self.engine.portfolio
+
+        daily_realized_pnl = Decimal("0")
+
+        for position in portfolio.closed_positions:
+            if position.closed_at is None:
+                continue
+
+            if self._ftmo_local_date(position.closed_at) != trading_date:
+                continue
+
+            daily_realized_pnl += self._decimal(
+                position.net_realized_pnl,
+            )
+
+        return self._decimal(portfolio.balance) - daily_realized_pnl
+
+    def _sync_ftmo_trading_days(self) -> int:
+        """Count unique Prague dates on which simulated positions opened."""
+
+        trading_dates: set[date] = set()
+
+        for position in self.engine.portfolio.positions.values():
+            if position.opened_at is None:
+                continue
+
+            trading_dates.add(
+                self._ftmo_local_date(position.opened_at),
+            )
+
+        self._ftmo_trading_dates = trading_dates
+
+        return len(trading_dates)
+
+    async def _evaluate_ftmo_protection(
+        self,
+        *,
+        timestamp: datetime,
+    ) -> None:
+        """
+        Enforce FTMO objectives against the simulated account.
+
+        Loss checks use equity, including unrealized P&L.
+        Profit targets use realized account balance.
+        Trading days use Europe/Prague dates.
+        """
+
+        config = self.ftmo_configuration
+
+        if config is None:
+            return
+
+        trading_days_count = self._sync_ftmo_trading_days()
+
+        if self._ftmo_failed or self._ftmo_phase_passed:
+            return
+
+        portfolio = self.engine.portfolio
+
+        trading_date = self._ftmo_local_date(timestamp)
+
+        # ----------------------------------------------------------
+        # DAILY REFERENCE AND DAILY LOCK RESET
+        # ----------------------------------------------------------
+
+        if self._ftmo_daily_reference_date != trading_date:
+            self._ftmo_daily_reference_date = trading_date
+
+            # Daily early protection releases on the next Prague day.
+            # Overall early protection and official breaches persist.
+            if self._ftmo_lock_reason == "FTMO_EARLY_DAILY_LOSS":
+                self._ftmo_locked = False
+                self._ftmo_lock_reason = None
+
+        self._ftmo_daily_start_balance = self._calculate_ftmo_daily_start_balance(
+            trading_date
+        )
+
+        # ----------------------------------------------------------
+        # CURRENT BALANCE AND EQUITY
+        # ----------------------------------------------------------
+
+        balance = self._decimal(portfolio.balance)
+
+        equity = balance + self._calculate_unrealized_pnl()
+
+        capital = config.initial_capital
+
+        daily_start = self._ftmo_daily_start_balance
+
+        # ----------------------------------------------------------
+        # OFFICIAL LOSS LIMITS
+        # ----------------------------------------------------------
+
+        daily_loss_limit = daily_start - capital * config.daily_loss_percent
+
+        overall_loss_limit = capital * (Decimal("1") - config.overall_loss_percent)
+
+        official_breach_reason = None
+
+        if equity <= overall_loss_limit:
+            official_breach_reason = "FTMO_MAXIMUM_LOSS_BREACH"
+
+        elif equity <= daily_loss_limit:
+            official_breach_reason = "FTMO_DAILY_LOSS_BREACH"
+
+        if official_breach_reason is not None:
+            self._ftmo_failed = True
+            self._ftmo_locked = True
+            self._ftmo_lock_reason = official_breach_reason
+            self._cancel_ftmo_pending_orders(timestamp)
+
+            self.result.errors.append(f"FTMO phase failed: {official_breach_reason}")
+
+            logger.warning(
+                "FTMO backtest loss breach: account_id=%s "
+                "phase=%s equity=%s reason=%s",
+                portfolio.account_id,
+                config.phase,
+                equity,
+                official_breach_reason,
+            )
+
+            if portfolio.open_positions:
+                await self.engine._close_open_positions(
+                    exit_reason=official_breach_reason,
+                )
+
+            return
+
+        # A persistent early lock must still be monitored against
+        # the official FTMO loss limits on every subsequent market event.
+        if self._ftmo_locked:
+            self._cancel_ftmo_pending_orders(timestamp)
+
+            if portfolio.open_positions:
+                await self.engine._close_open_positions(
+                    exit_reason=self._ftmo_lock_reason or "FTMO_PROTECTION",
+                )
+
+            return
+
+        # ----------------------------------------------------------
+        # AQE EARLY PROTECTION
+        # ----------------------------------------------------------
+
+        daily_early_limit = (
+            daily_start - capital * config.daily_early_protection_percent
+        )
+
+        overall_early_limit = capital * (
+            Decimal("1") - config.overall_early_protection_percent
+        )
+
+        early_lock_reason = None
+
+        if equity <= overall_early_limit:
+            early_lock_reason = "FTMO_EARLY_MAXIMUM_LOSS"
+
+        elif equity <= daily_early_limit:
+            early_lock_reason = "FTMO_EARLY_DAILY_LOSS"
+
+        if early_lock_reason is not None:
+            self._ftmo_locked = True
+            self._ftmo_lock_reason = early_lock_reason
+            self._ftmo_target_pending = False
+            self._cancel_ftmo_pending_orders(timestamp)
+
+            logger.warning(
+                "FTMO backtest early protection triggered: "
+                "account_id=%s phase=%s equity=%s reason=%s",
+                portfolio.account_id,
+                config.phase,
+                equity,
+                early_lock_reason,
+            )
+
+            if portfolio.open_positions:
+                await self.engine._close_open_positions(
+                    exit_reason=early_lock_reason,
+                )
+
+                # Recheck official loss limits after liquidation costs.
+                await self._evaluate_ftmo_protection(timestamp=timestamp)
+
+            return
+
+        # ----------------------------------------------------------
+        # PROFIT TARGET AND MINIMUM TRADING DAYS
+        # ----------------------------------------------------------
+
+        if config.phase == "CHALLENGE":
+            target_percent = config.challenge_profit_target_percent
+            pass_reason = "FTMO_CHALLENGE_PASSED"
+
+        elif config.phase == "VERIFICATION":
+            target_percent = config.verification_profit_target_percent
+            pass_reason = "FTMO_VERIFICATION_PASSED"
+
+        else:
+            raise BacktestOrchestrationError(f"Unsupported FTMO phase: {config.phase}")
+
+        target_balance = capital * (Decimal("1") + target_percent)
+
+        objectives_met = (
+            trading_days_count >= config.minimum_trading_days
+            and balance >= target_balance
+        )
+
+        if not objectives_met:
+            self._ftmo_target_pending = False
+            return
+
+        # The target has been reached, but existing positions must
+        # close before the phase can be considered passed.
+        if portfolio.open_positions:
+            self._ftmo_target_pending = True
+            self._cancel_ftmo_pending_orders(timestamp)
+            return
+
+        self._cancel_ftmo_pending_orders(timestamp)
+        self._ftmo_target_pending = False
+        self._ftmo_phase_passed = True
+        self._ftmo_locked = True
+        self._ftmo_lock_reason = pass_reason
+
+        logger.info(
+            "FTMO backtest phase passed: account_id=%s "
+            "phase=%s balance=%s target=%s trading_days=%s",
+            portfolio.account_id,
+            config.phase,
+            balance,
+            target_balance,
+            trading_days_count,
+        )
+
+    def _cancel_ftmo_pending_orders(self, timestamp: datetime) -> None:
+        """Cancel all outstanding entries after an FTMO lock or target."""
+        self.engine.pending_orders.cancel_all(timestamp=timestamp)
+        self.engine._sync_pending_order_ids()
 
     # ==================================================================
     # SIGNAL
@@ -685,6 +1084,15 @@ class BacktestOrchestrator:
             strategy_result.errors.append(
                 message,
             )
+
+            return
+
+        if self.ftmo_configuration is not None and (
+            self._ftmo_locked or self._ftmo_phase_passed or self._ftmo_target_pending
+        ):
+            self.result.rejected_decisions += 1
+            strategy_result.rejected_decisions += 1
+            symbol_result.rejected_decisions += 1
 
             return
 
@@ -869,15 +1277,11 @@ class BacktestOrchestrator:
             ),
         )
 
-    def _calculate_unrealized_pnl(
-        self,
-    ) -> Decimal:
+    def _calculate_unrealized_pnl(self) -> Decimal:
         """
-        Calculate floating P&L for every open position in the shared
-        portfolio using the same resolved contract sizes used elsewhere
-        in the backtest.
+        Calculate net floating P&L, including accrued commission and swap,
+        for every open position.
         """
-
         portfolio = self.engine.portfolio
 
         if not portfolio.open_positions:
@@ -889,16 +1293,24 @@ class BacktestOrchestrator:
             return Decimal("0")
 
         prices = {
-            symbol.strip().upper(): self._decimal(
-                price,
-            )
+            symbol.strip().upper(): self._decimal(price)
             for symbol, price in latest_prices.items()
         }
 
-        return portfolio.total_unrealized_pnl(
+        gross_unrealized = portfolio.total_unrealized_pnl(
             prices=prices,
             contract_sizes=self._resolved_contract_sizes(),
         )
+
+        open_position_costs = sum(
+            (
+                self._decimal(position.commission) - self._decimal(position.swap)
+                for position in portfolio.open_positions
+            ),
+            Decimal("0"),
+        )
+
+        return gross_unrealized - open_position_costs
 
     def _update_daily_pnl_clock(
         self,

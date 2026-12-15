@@ -27,3 +27,8 @@ class DealResponse(BaseModel):
     comment: str
     time: int
     entry: int | None = None
+    fee: float = 0.0
+
+
+    type: int | None = None
+    time_msc: int | None = None

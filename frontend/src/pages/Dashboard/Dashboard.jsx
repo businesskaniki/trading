@@ -869,7 +869,8 @@ const Dashboard = () => {
   // DASHBOARD ERROR
   // --------------------------------------------------
 
-  const dashboardError = error || engine.error;
+  const brokerAccountError = dashboardState.brokerAccountError;
+  const dashboardError = error || brokerAccountError || engine.error;
 
   // --------------------------------------------------
   // AUTO-DISMISS ERRORS

@@ -58,6 +58,13 @@ from app.repositories.position_management_repository import (
 from app.services.position_management_service import (
     PositionManagementService,
 )
+from app.repositories.ftmo_challenge_repository import (
+    FTMOChallengeRepository,
+)
+
+from app.services.ftmo_challenge_service import (
+    FTMOChallengeService,
+)
 
 # ==========================================================
 # DATABASE
@@ -377,6 +384,16 @@ def get_position_management_service(
 ) -> PositionManagementService:
     return PositionManagementService(
         PositionManagementRepository(db),
+    )
+
+
+def get_ftmo_challenge_service(
+    db: AsyncSession = Depends(get_db),
+) -> FTMOChallengeService:
+    return FTMOChallengeService(
+        repository=FTMOChallengeRepository(db),
+        trading_account_repository=TradingAccountRepository(db),
+        risk_profile_repository=RiskProfileRepository(db),
     )
 
 

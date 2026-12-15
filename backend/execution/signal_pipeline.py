@@ -34,6 +34,7 @@ class SignalContextError(SignalPipelineError):
 
 
 MarginProvider = Callable[..., Awaitable[dict[str, Any]]]
+FTMOEntryGuard = Callable[[], Awaitable[str | None]]
 
 
 @dataclass(slots=True)
@@ -45,6 +46,10 @@ class SignalPipelineStats:
     risk_evaluations: int = 0
     risk_rejections: int = 0
     approved: int = 0
+
+    # FTMO entry protection is independent of generic Risk Engine approval.
+    ftmo_blocks: int = 0
+    ftmo_check_failures: int = 0
 
     # A broker-margin failure is a fail-closed precondition failure. It is
     # counted separately because no final RiskDecision is manufactured.
@@ -66,6 +71,7 @@ class SignalPipelineStats:
     # Most recent context/margin construction failure.
     last_context_failure: dict[str, str] | None = None
     last_margin_failure: dict[str, str] | None = None
+    last_ftmo_block: dict[str, str] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a serializable snapshot of all pipeline counters."""
@@ -75,6 +81,8 @@ class SignalPipelineStats:
             "risk_evaluations": self.risk_evaluations,
             "risk_rejections": self.risk_rejections,
             "approved": self.approved,
+            "ftmo_blocks": self.ftmo_blocks,
+            "ftmo_check_failures": self.ftmo_check_failures,
             "margin_calculation_failures": self.margin_calculation_failures,
             "execution_successes": self.execution_successes,
             "execution_placements": self.execution_placements,
@@ -85,6 +93,7 @@ class SignalPipelineStats:
             "execution_failures": self.execution_failures,
             "last_context_failure": self.last_context_failure,
             "last_margin_failure": self.last_margin_failure,
+            "last_ftmo_block": self.last_ftmo_block,
         }
 
 
@@ -111,12 +120,14 @@ class SignalRiskExecutionPipeline:
         execution_engine: ExecutionEngine,
         context_provider: RiskContextProvider,
         margin_provider: MarginProvider | None = None,
+        ftmo_entry_guard: FTMOEntryGuard | None = None,
         bus: EventBus | None = None,
     ) -> None:
         self._risk_engine = risk_engine
         self._execution_engine = execution_engine
         self._context_provider = context_provider
         self._margin_provider = margin_provider
+        self._ftmo_entry_guard = ftmo_entry_guard
         self._event_bus = bus if bus is not None else event_bus
 
         self._started = False
@@ -432,6 +443,56 @@ class SignalRiskExecutionPipeline:
             decision.position_size,
         )
 
+        # 4a. FTMO protection must permit entry before execution.
+        # A failed protection check is fail-closed: do not submit the order.
+        if self._ftmo_entry_guard is not None:
+            try:
+                block_reason = await self._ftmo_entry_guard()
+            except Exception as exc:
+                self._stats.ftmo_check_failures += 1
+                self._stats.last_ftmo_block = {
+                    "signal_id": str(signal.signal_id),
+                    "symbol": str(signal.symbol),
+                    "exception_type": type(exc).__name__,
+                    "reason": str(exc)[:1000],
+                }
+
+                bridge_error = self._find_bridge_connectivity_error(exc)
+                if bridge_error is not None:
+                    self._log_bridge_unavailable(
+                        phase="ftmo_protection",
+                        signal=signal,
+                        exc=bridge_error,
+                    )
+                else:
+                    logger.exception(
+                        "FTMO protection check failed; order submission blocked: "
+                        "signal_id=%s decision_id=%s symbol=%s",
+                        signal.signal_id,
+                        decision.decision_id,
+                        signal.symbol,
+                    )
+
+                return decision
+
+            if block_reason:
+                self._stats.ftmo_blocks += 1
+                self._stats.last_ftmo_block = {
+                    "signal_id": str(signal.signal_id),
+                    "symbol": str(signal.symbol),
+                    "reason": str(block_reason)[:1000],
+                }
+
+                logger.warning(
+                    "FTMO protection blocked approved signal: "
+                    "signal_id=%s decision_id=%s symbol=%s reason=%s",
+                    signal.signal_id,
+                    decision.decision_id,
+                    signal.symbol,
+                    block_reason,
+                )
+                return decision
+
         try:
             result = await self._execution_engine.execute(decision)
         except ExecutionRejectedError as exc:
@@ -684,5 +745,6 @@ __all__ = [
     "SignalPipelineError",
     "SignalContextError",
     "SignalPipelineStats",
+    "FTMOEntryGuard",
     "SignalRiskExecutionPipeline",
 ]

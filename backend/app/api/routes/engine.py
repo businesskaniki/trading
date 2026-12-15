@@ -2,10 +2,16 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
 from app.core.engine import get_aqe_engine
+from app.database.models.user import User
+from app.services.trading_account_service import TradingAccountService
+from app.api.dependencies import (
+    get_current_user,
+    get_trading_account_service,
+)
 from engine.exceptions import EngineStateError
 
 router = APIRouter(
@@ -25,13 +31,44 @@ class EngineStartRequest(BaseModel):
     account_id: UUID
 
 
+async def _verify_engine_account_ownership(
+    engine,
+    current_user: User,
+    service: TradingAccountService,
+) -> None:
+    account_id = engine.context.account_id
+
+    if account_id is None:
+        return
+
+    try:
+        await service.get_owned_account(
+            account_id=account_id,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Engine runtime not found.",
+        ) from exc
+
+
 @router.get("/status")
-async def get_engine_status() -> dict:
+async def get_engine_status(
+    current_user: User = Depends(get_current_user),
+    service: TradingAccountService = Depends(get_trading_account_service),
+) -> dict:
     """
     Return the current AQE engine state and component status.
     """
 
     engine = get_aqe_engine()
+
+    await _verify_engine_account_ownership(
+        engine,
+        current_user,
+        service,
+    )
 
     return engine.snapshot()
 
@@ -39,6 +76,8 @@ async def get_engine_status() -> dict:
 @router.post("/start")
 async def start_engine(
     request: EngineStartRequest,
+    current_user: User = Depends(get_current_user),
+    service: TradingAccountService = Depends(get_trading_account_service),
 ) -> dict:
     """
     Explicitly start the AQE trading runtime for a trading account.
@@ -62,6 +101,25 @@ async def start_engine(
     """
 
     engine = get_aqe_engine()
+
+    # An already-active runtime must belong to the caller.
+    await _verify_engine_account_ownership(
+        engine,
+        current_user,
+        service,
+    )
+
+    # The requested account must belong to the caller.
+    try:
+        await service.get_owned_account(
+            account_id=request.account_id,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Trading account not found.",
+        ) from exc
 
     try:
         await engine.start(
@@ -90,7 +148,10 @@ async def start_engine(
 
 
 @router.post("/stop")
-async def stop_engine() -> dict:
+async def stop_engine(
+    current_user: User = Depends(get_current_user),
+    service: TradingAccountService = Depends(get_trading_account_service),
+) -> dict:
     """
     Explicitly stop the AQE trading runtime.
 
@@ -107,6 +168,12 @@ async def stop_engine() -> dict:
     """
 
     engine = get_aqe_engine()
+
+    await _verify_engine_account_ownership(
+        engine,
+        current_user,
+        service,
+    )
 
     try:
         await engine.stop()
@@ -127,7 +194,10 @@ async def stop_engine() -> dict:
 
 
 @router.post("/pause")
-async def pause_engine() -> dict:
+async def pause_engine(
+    current_user: User = Depends(get_current_user),
+    service: TradingAccountService = Depends(get_trading_account_service),
+) -> dict:
     """
     Pause the AQE trading runtime.
 
@@ -136,6 +206,12 @@ async def pause_engine() -> dict:
     """
 
     engine = get_aqe_engine()
+
+    await _verify_engine_account_ownership(
+        engine,
+        current_user,
+        service,
+    )
 
     try:
         await engine.pause()
@@ -156,12 +232,21 @@ async def pause_engine() -> dict:
 
 
 @router.post("/resume")
-async def resume_engine() -> dict:
+async def resume_engine(
+    current_user: User = Depends(get_current_user),
+    service: TradingAccountService = Depends(get_trading_account_service),
+) -> dict:
     """
     Resume the AQE trading runtime from PAUSED state.
     """
 
     engine = get_aqe_engine()
+
+    await _verify_engine_account_ownership(
+        engine,
+        current_user,
+        service,
+    )
 
     try:
         await engine.resume()

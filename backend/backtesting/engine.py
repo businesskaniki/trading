@@ -1,4 +1,5 @@
 """Core simulation engine and configuration for AQE backtesting."""
+
 from __future__ import annotations
 
 import asyncio
@@ -36,39 +37,53 @@ from .orders import (
 )
 from .portfolio import BacktestPortfolio
 from .position import BacktestPositionSide
+
+
 # ======================================================================
 # EXCEPTIONS
 # ======================================================================
 class BacktestEngineError(Exception):
     """Base exception for backtest engine failures."""
+
+
 class BacktestConfigurationError(BacktestEngineError):
     """Raised when backtest configuration is invalid."""
+
+
 # ======================================================================
 # STATUS
 # ======================================================================
 class BacktestStatus(StrEnum):
     """Lifecycle states for a backtest run."""
+
     CREATED = "CREATED"
     RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
     STOPPED = "STOPPED"
     FAILED = "FAILED"
+
+
 # ======================================================================
 # PERIOD
 # ======================================================================
 class BacktestPeriodUnit(StrEnum):
     """Supported relative backtest period units."""
+
     MINUTES = "minutes"
     HOURS = "hours"
     DAYS = "days"
     WEEKS = "weeks"
     MONTHS = "months"
     YEARS = "years"
+
+
 @dataclass(frozen=True, slots=True)
 class BacktestPeriod:
     """Relative historical period requested for a backtest."""
+
     value: int
     unit: BacktestPeriodUnit
+
     def __post_init__(self) -> None:
         if isinstance(self.unit, str):
             try:
@@ -104,6 +119,7 @@ class BacktestPeriod:
             raise BacktestConfigurationError(
                 "Backtest period unit is invalid.",
             )
+
     @classmethod
     def from_value(
         cls,
@@ -150,6 +166,7 @@ class BacktestPeriod:
         raise BacktestConfigurationError(
             "Backtest period must be a BacktestPeriod or mapping.",
         )
+
     def resolve(
         self,
         *,
@@ -190,6 +207,7 @@ class BacktestPeriod:
         raise BacktestConfigurationError(
             f"Unsupported backtest period unit: {self.unit!r}",
         )
+
     @staticmethod
     def _subtract_months(
         value: datetime,
@@ -214,6 +232,7 @@ class BacktestPeriod:
             month=target_month,
             day=target_day,
         )
+
     @staticmethod
     def _normalize_datetime(
         value: datetime,
@@ -225,6 +244,8 @@ class BacktestPeriod:
         return value.astimezone(
             timezone.utc,
         )
+
+
 # ======================================================================
 # SYMBOL SPECIFICATION
 # ======================================================================
@@ -244,6 +265,7 @@ class BacktestSymbolSpecification:
     This is a simulation convention and should not be interpreted as a
     broker-reported MT5 tick value.
     """
+
     symbol: str
     broker_symbol: str | None = None
     digits: int | None = None
@@ -253,6 +275,7 @@ class BacktestSymbolSpecification:
     min_volume: Decimal | None = None
     max_volume: Decimal | None = None
     volume_step: Decimal | None = None
+
     def __post_init__(self) -> None:
         # ==============================================================
         # SYMBOL
@@ -383,6 +406,7 @@ class BacktestSymbolSpecification:
             "volume_step",
             normalized_volume_step,
         )
+
     @staticmethod
     def _normalize_positive_decimal(
         value: Decimal | None,
@@ -409,6 +433,7 @@ class BacktestSymbolSpecification:
                 f"{field_name} for '{symbol}' must be greater than zero.",
             )
         return normalized
+
     @property
     def tick_value(self) -> Decimal | None:
         """
@@ -419,6 +444,8 @@ class BacktestSymbolSpecification:
         if self.contract_size is None:
             return None
         return self.tick_size * self.contract_size
+
+
 # ======================================================================
 # CONFIGURATION
 # ======================================================================
@@ -444,6 +471,7 @@ class BacktestConfig:
     request.
     There is intentionally no strategy identity here.
     """
+
     account_id: UUID
     initial_balance: Decimal
     symbols: tuple[str, ...] = ()
@@ -483,6 +511,7 @@ class BacktestConfig:
         default=None,
         repr=False,
     )
+
     def __post_init__(self) -> None:
         # ==============================================================
         # ACCOUNT
@@ -769,6 +798,7 @@ class BacktestConfig:
                 self.close_positions_at_end,
             ),
         )
+
     @staticmethod
     def _normalize_datetime(
         value: datetime | None,
@@ -782,12 +812,14 @@ class BacktestConfig:
         return value.astimezone(
             timezone.utc,
         )
+
     @property
     def has_resolved_market_universe(self) -> bool:
         """Return whether symbols and timeframes are resolved."""
         return bool(
             self.symbols and self.timeframes,
         )
+
     @property
     def historical_range(
         self,
@@ -798,6 +830,7 @@ class BacktestConfig:
                 "Backtest historical range has not been resolved.",
             )
         return self.start, self.end
+
     def symbol_specification(
         self,
         symbol: str,
@@ -807,17 +840,21 @@ class BacktestConfig:
         return self.symbol_specifications.get(
             normalized_symbol,
         )
+
+
 # ======================================================================
 # EXECUTION RECORD
 # ======================================================================
 @dataclass(frozen=True, slots=True)
 class BacktestExecutionRecord:
     """Immutable execution record produced during a backtest."""
+
     timestamp: datetime
     order: ExecutionOrder
     result: ExecutionResult
     strategy_id: str | None = None
     strategy_name: str | None = None
+
     def __post_init__(self) -> None:
         timestamp = self.timestamp
         if timestamp.tzinfo is None:
@@ -833,12 +870,15 @@ class BacktestExecutionRecord:
             "timestamp",
             timestamp,
         )
+
+
 # ======================================================================
 # RUN STATE
 # ======================================================================
 @dataclass(slots=True)
 class BacktestRun:
     """Runtime state and results for one backtest."""
+
     run_id: UUID
     config: BacktestConfig
     status: BacktestStatus = BacktestStatus.CREATED
@@ -856,12 +896,15 @@ class BacktestRun:
     errors: list[str] = field(
         default_factory=list,
     )
+
     @property
     def duration_seconds(self) -> float | None:
         """Return wall-clock runtime duration."""
         if self.started_at is None or self.completed_at is None:
             return None
         return (self.completed_at - self.started_at).total_seconds()
+
+
 # ======================================================================
 # ENGINE
 # ======================================================================
@@ -923,6 +966,7 @@ class BacktestEngine:
         ]
         | None
     ) = None
+
     def __post_init__(self) -> None:
         if not isinstance(
             self.market_data,
@@ -970,6 +1014,7 @@ class BacktestEngine:
             run_id=uuid4(),
             config=self.config,
         )
+
     # ==================================================================
     # LIFECYCLE
     # ==================================================================
@@ -1012,11 +1057,7 @@ class BacktestEngine:
                 # Yield periodically so FastAPI can continue servicing
                 # status, stop, health, and other API requests while the
                 # simulation is running.
-                if (
-                    self.run.processed_events
-                    % self.EVENT_LOOP_YIELD_INTERVAL
-                    == 0
-                ):
+                if self.run.processed_events % self.EVENT_LOOP_YIELD_INTERVAL == 0:
                     await asyncio.sleep(0)
             if self.is_running and not processed_any_event:
                 raise BacktestEngineError(
@@ -1043,12 +1084,14 @@ class BacktestEngine:
                 timezone.utc,
             )
         return self.run
+
     def stop(self) -> None:
         """
         Request cooperative termination after the current event.
         """
         if self.is_running:
             self.run.status = BacktestStatus.STOPPED
+
     def _validate_runtime_configuration(
         self,
     ) -> None:
@@ -1084,6 +1127,7 @@ class BacktestEngine:
             raise BacktestConfigurationError(
                 "Backtest account leverage must be greater than zero.",
             )
+
     # ==================================================================
     # EVENT PROCESSING
     # ==================================================================
@@ -1168,6 +1212,7 @@ class BacktestEngine:
         # Account valuation
         # ==============================================================
         self._mark_portfolio_to_market()
+
     # ==================================================================
     # MARKET STATE
     # ==================================================================
@@ -1183,6 +1228,7 @@ class BacktestEngine:
         return BacktestMarket(
             candle=event.candle,
         )
+
     def _update_market(
         self,
         market: BacktestMarket,
@@ -1195,6 +1241,7 @@ class BacktestEngine:
         self._latest_prices[symbol] = self._decimal(
             market.mid,
         )
+
     def _store_market(
         self,
         market: BacktestMarket,
@@ -1203,6 +1250,7 @@ class BacktestEngine:
         self._update_market(
             market,
         )
+
     def _current_market_for(
         self,
         symbol: str,
@@ -1217,6 +1265,7 @@ class BacktestEngine:
             raise BacktestEngineError(
                 f"No market data is available for " f"'{normalized_symbol}'.",
             ) from exc
+
     @property
     def current_markets(
         self,
@@ -1225,6 +1274,7 @@ class BacktestEngine:
         return dict(
             self._markets,
         )
+
     @property
     def latest_prices(
         self,
@@ -1233,6 +1283,7 @@ class BacktestEngine:
         return dict(
             self._latest_prices,
         )
+
     # ==================================================================
     # ORDER SUBMISSION
     # ==================================================================
@@ -1346,6 +1397,7 @@ class BacktestEngine:
         raise BacktestEngineError(
             f"Unsupported execution order type: {order.order_type!r}",
         )
+
     # ==================================================================
     # PENDING ORDERS
     # ==================================================================
@@ -1396,6 +1448,7 @@ class BacktestEngine:
             strategy_name=pending.strategy_name,
         )
         self._mark_portfolio_to_market()
+
     # ==================================================================
     # EXECUTION RECORDING
     # ==================================================================
@@ -1418,6 +1471,7 @@ class BacktestEngine:
                 strategy_name=strategy_name,
             ),
         )
+
     def _record_exit_results(
         self,
         *,
@@ -1453,6 +1507,7 @@ class BacktestEngine:
                 strategy_id=position.strategy_id,
                 strategy_name=position.strategy_name,
             )
+
     def _find_position_by_broker_id(
         self,
         broker_position_id: int,
@@ -1467,6 +1522,7 @@ class BacktestEngine:
             ):
                 return position
         return None
+
     # ==================================================================
     # PORTFOLIO
     # ==================================================================
@@ -1486,6 +1542,7 @@ class BacktestEngine:
             contract_sizes=self._resolved_contract_sizes(),
             timestamp=self.run.current_time,
         )
+
     def _resolved_contract_sizes(
         self,
     ) -> dict[str, Decimal]:
@@ -1515,6 +1572,7 @@ class BacktestEngine:
                 value,
             )
         return resolved
+
     def _contract_size(
         self,
         symbol: str,
@@ -1551,11 +1609,14 @@ class BacktestEngine:
             return Decimal("100")
         # Preserve the existing generic fallback.
         return Decimal("1")
+
     # ==================================================================
     # END OF BACKTEST
     # ==================================================================
     async def _close_open_positions(
         self,
+        *,
+        exit_reason: str = "BACKTEST_END",
     ) -> None:
         """
         Close every remaining open position using the latest known
@@ -1576,7 +1637,7 @@ class BacktestEngine:
             result = self.execution.close_position(
                 position_id=position.position_id,
                 market=market,
-                exit_reason="BACKTEST_END",
+                exit_reason=exit_reason,
                 contract_size=contract_size,
             )
             order_side = (
@@ -1599,6 +1660,7 @@ class BacktestEngine:
                 strategy_name=position.strategy_name,
             )
         self._mark_portfolio_to_market()
+
     # ==================================================================
     # CALLBACKS
     # ==================================================================
@@ -1618,6 +1680,7 @@ class BacktestEngine:
         ):
             return await result
         return result
+
     # ==================================================================
     # STATE / METRICS
     # ==================================================================
@@ -1627,30 +1690,35 @@ class BacktestEngine:
     ) -> bool:
         """Return whether the backtest is currently running."""
         return self.run.status == BacktestStatus.RUNNING
+
     @property
     def is_completed(
         self,
     ) -> bool:
         """Return whether the backtest completed successfully."""
         return self.run.status == BacktestStatus.COMPLETED
+
     @property
     def equity(
         self,
     ) -> Decimal:
         """Return current marked account equity."""
         return self._mark_portfolio_to_market()
+
     @property
     def balance(
         self,
     ) -> Decimal:
         """Return current account balance."""
         return self.portfolio.balance
+
     @property
     def realized_pnl(
         self,
     ) -> Decimal:
         """Return realized portfolio P&L."""
         return self.portfolio.realized_pnl
+
     @property
     def unrealized_pnl(
         self,
@@ -1664,6 +1732,7 @@ class BacktestEngine:
             prices=self._latest_prices,
             contract_sizes=self._resolved_contract_sizes(),
         )
+
     # ==================================================================
     # PENDING ORDER STATE
     # ==================================================================
@@ -1674,6 +1743,7 @@ class BacktestEngine:
         self.run.pending_orders = [
             pending.order_id for pending in self.pending_orders.pending()
         ]
+
     # ==================================================================
     # COMPATIBILITY
     # ==================================================================
@@ -1685,6 +1755,7 @@ class BacktestEngine:
         self._store_market(
             market,
         )
+
     # ==================================================================
     # HELPERS
     # ==================================================================
@@ -1705,6 +1776,7 @@ class BacktestEngine:
                 "Symbol cannot be empty.",
             )
         return normalized
+
     @staticmethod
     def _normalize_datetime(
         value: datetime,
@@ -1723,6 +1795,7 @@ class BacktestEngine:
         return value.astimezone(
             timezone.utc,
         )
+
     @staticmethod
     def _decimal(
         value: Any,
@@ -1753,6 +1826,7 @@ class BacktestEngine:
                 f"Decimal value must be finite: {value!r}",
             )
         return result
+
     @staticmethod
     def _uuid_as_int(
         value: UUID,

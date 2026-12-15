@@ -23,6 +23,7 @@ from app.api.routes import (
     internal_bridge,
     risk_profiles,
     position_management,
+    ftmo_challenge,
 )
 
 api_router = APIRouter()
@@ -49,3 +50,4 @@ api_router.include_router(backtests.router)
 api_router.include_router(internal_bridge.router)
 api_router.include_router(risk_profiles.router)
 api_router.include_router(position_management.router)
+api_router.include_router(ftmo_challenge.router)

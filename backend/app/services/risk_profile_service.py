@@ -115,12 +115,21 @@ class RiskProfileService:
         profile = await self.get_or_create_profile(account_id)
 
         candidate = self._profile_config_data(profile)
-        candidate.update(update_data)
 
-        # Validate the complete resulting configuration, not only
-        # the individual values in this partial update.
+        # Only validate fields belonging to the general Risk Engine.
+        # FTMO protection is a separate account-level setting.
+        risk_update_data = {
+            field: value
+            for field, value in update_data.items()
+            if field in PROFILE_CONFIG_FIELDS
+        }
+
+        candidate.update(risk_update_data)
+
+        # Validate the complete resulting general risk configuration.
         self._validate_config(candidate)
 
+        # Persist both general risk settings and FTMO settings.
         return await self.repository.update(
             profile,
             **update_data,

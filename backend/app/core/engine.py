@@ -6,6 +6,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
+import asyncio
+import time
 
 from app.core.config import settings
 from app.database.session import SessionLocal
@@ -107,7 +109,11 @@ class AQEEngine:
     It coordinates lifecycle and component ownership only.
 
     Constructing AQEEngine never starts trading infrastructure.
+
     """
+
+    FTMO_MONITOR_INTERVAL_SECONDS = 5.0
+    FTMO_MONITOR_WARNING_INTERVAL_SECONDS = 60.0
 
     def __init__(
         self,
@@ -125,6 +131,8 @@ class AQEEngine:
 
         self._runtime: ExecutionRuntime | None = None
         self._broker_connected = False
+        self._ftmo_monitor_task: asyncio.Task[None] | None = None
+        self._ftmo_monitor_last_warning_at: float | None = None
 
         self._paused_strategy_ids: set[str] = set()
 
@@ -226,6 +234,7 @@ class AQEEngine:
             self.context.mode = self._resolve_runtime_mode(
                 self._runtime,
             )
+
             # ----------------------------------------------------------
             # 3. Strategy catalog + account StrategyRuns
             # ----------------------------------------------------------
@@ -251,6 +260,16 @@ class AQEEngine:
             await self._start_broker()
             await self._start_order_reconciliation()
             await self._start_position_reconciliation()
+
+            # ----------------------------------------------------------
+            # FTMO continuous protection monitoring.
+            #
+            # Start after broker and position reconciliation, but
+            # before strategies can generate trading signals.
+            # ----------------------------------------------------------
+
+            await self._start_ftmo_protection_monitor()
+
             # ----------------------------------------------------------
             # 5. Market data
             # ----------------------------------------------------------
@@ -364,6 +383,12 @@ class AQEEngine:
 
         try:
             await self._stop_strategy_runtime()
+
+        except Exception as exc:
+            shutdown_errors.append(exc)
+
+        try:
+            await self._stop_ftmo_protection_monitor()
 
         except Exception as exc:
             shutdown_errors.append(exc)
@@ -777,7 +802,6 @@ class AQEEngine:
             runtime.account.account_id,
         )
 
-
     async def _start_market_data(self) -> None:
         """
         Start market-data subscribers before the tick producer.
@@ -793,9 +817,7 @@ class AQEEngine:
         runtime = self._runtime
 
         if runtime is None:
-            raise RuntimeError(
-                "Cannot start market data without an execution runtime."
-            )
+            raise RuntimeError("Cannot start market data without an execution runtime.")
 
         # Subscribe all downstream tick consumers before ticks arrive.
         await runtime.live_tick_hub.start()
@@ -827,8 +849,6 @@ class AQEEngine:
             "Market-data runtime started. account_id=%s",
             runtime.account.account_id,
         )
-        
-
 
     async def _start_strategy_runtime(self) -> None:
         """
@@ -1009,7 +1029,6 @@ class AQEEngine:
                 f"Failed to stop AQE strategy runtime: {exc}"
             ) from exc
 
-
     async def _stop_market_data(self) -> None:
         """
         Stop the market-data producer before its event subscribers.
@@ -1026,17 +1045,13 @@ class AQEEngine:
         try:
             await runtime.historical_data_synchronizer.stop()
         except Exception:
-            logger.exception(
-                "Failed to stop historical-data synchronization."
-            )
+            logger.exception("Failed to stop historical-data synchronization.")
 
         # Stop the tick producer before unsubscribing its consumers.
         try:
             await runtime.market_data_consumer.stop()
         except Exception:
-            logger.exception(
-                "Failed to stop the market-data consumer."
-            )
+            logger.exception("Failed to stop the market-data consumer.")
 
         # Stop each subscriber independently so one failure does not
         # prevent the remaining components from being shut down.
@@ -1056,8 +1071,7 @@ class AQEEngine:
         logger.info(
             "Market-data runtime stopped. account_id=%s",
             runtime.account.account_id,
-        ) 
-
+        )
 
     async def _stop_broker(self) -> None:
         """Disconnect the account-specific broker."""
@@ -1106,10 +1120,17 @@ class AQEEngine:
             logger.exception("Startup cleanup failed while stopping strategies.")
 
         try:
+            await self._stop_ftmo_protection_monitor()
+
+        except Exception:
+            logger.exception("Startup cleanup failed while stopping FTMO monitoring.")
+
+        try:
             await self._stop_market_data()
 
         except Exception:
             logger.exception("Startup cleanup failed while stopping market data.")
+
         try:
             await self._stop_position_reconciliation()
 
@@ -1712,6 +1733,124 @@ class AQEEngine:
             "Position reconciliation started. account_id=%s",
             account_id,
         )
+
+        # ==================================================================
+
+    # FTMO PROTECTION MONITOR
+    # ==================================================================
+
+    async def _start_ftmo_protection_monitor(self) -> None:
+        """Start continuous account-level FTMO protection monitoring."""
+
+        runtime = self._require_runtime()
+
+        if not self._requires_broker:
+            return
+
+        service = runtime.ftmo_protection_service
+
+        if service is None:
+            logger.warning(
+                "FTMO protection service is not configured. "
+                "Continuous FTMO monitoring is unavailable."
+            )
+            return
+
+        task = self._ftmo_monitor_task
+
+        if task is not None and not task.done():
+            return
+
+        # Perform an initial evaluation before strategy deployment.
+        # A broker failure is logged but does not abort engine startup.
+        # The signal pipeline independently blocks entries when an
+        # enabled FTMO check cannot be completed.
+        try:
+            await service.enforce_protection()
+
+        except Exception:
+            logger.exception(
+                "Initial FTMO protection evaluation failed. " "The monitor will retry."
+            )
+
+        self._ftmo_monitor_task = asyncio.create_task(
+            self._ftmo_protection_monitor_loop(service),
+            name=f"aqe-ftmo-monitor-{runtime.account.account_id}",
+        )
+
+        logger.info(
+            "FTMO protection monitor started. account_id=%s interval=%ss",
+            runtime.account.account_id,
+            self.FTMO_MONITOR_INTERVAL_SECONDS,
+        )
+
+    async def _ftmo_protection_monitor_loop(self, service) -> None:
+        """Continuously evaluate FTMO protection and enforce liquidation."""
+
+        try:
+            while True:
+                await asyncio.sleep(
+                    self.FTMO_MONITOR_INTERVAL_SECONDS,
+                )
+
+                try:
+                    await service.enforce_protection()
+
+                    if self._ftmo_monitor_last_warning_at is not None:
+                        logger.info("FTMO protection monitoring recovered.")
+                        self._ftmo_monitor_last_warning_at = None
+
+                except asyncio.CancelledError:
+                    raise
+
+                except Exception:
+                    now = time.monotonic()
+
+                    should_log = (
+                        self._ftmo_monitor_last_warning_at is None
+                        or now - self._ftmo_monitor_last_warning_at
+                        >= self.FTMO_MONITOR_WARNING_INTERVAL_SECONDS
+                    )
+
+                    if should_log:
+                        logger.exception(
+                            "FTMO protection monitoring failed. "
+                            "The monitor will retry. account_id=%s",
+                            self.context.account_id,
+                        )
+                        self._ftmo_monitor_last_warning_at = now
+
+        except asyncio.CancelledError:
+            logger.info(
+                "FTMO protection monitor task cancelled. account_id=%s",
+                self.context.account_id,
+            )
+            raise
+
+    async def _stop_ftmo_protection_monitor(self) -> None:
+        """Cancel and await the FTMO monitoring task."""
+
+        task = self._ftmo_monitor_task
+
+        if task is None:
+            return
+
+        self._ftmo_monitor_task = None
+
+        task.cancel()
+
+        try:
+            await task
+
+        except asyncio.CancelledError:
+            pass
+
+        except Exception:
+            logger.exception("FTMO protection monitor failed during shutdown.")
+
+        self._ftmo_monitor_last_warning_at = None
+
+        logger.info("FTMO protection monitor stopped.")
 
     async def _stop_position_reconciliation(self) -> None:
         """
