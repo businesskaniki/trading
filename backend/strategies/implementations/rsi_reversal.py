@@ -1,8 +1,8 @@
-
 """RSI mean-reversion strategy with ATR risk levels and trend filtering."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -26,15 +26,150 @@ from strategies.core.signal import TradingSignal
 from strategies.indicators import ATR, RSI
 
 
+class _ADX:
+    """Wilder ADX implementation."""
+
+    def __init__(self, period: int) -> None:
+        if period < 1:
+            raise ValueError("ADX period must be at least 1.")
+
+        self._period = period
+        self._prev_high: float | None = None
+        self._prev_low: float | None = None
+        self._prev_close: float | None = None
+
+        self._count = 0
+        self._tr = 0.0
+        self._plus_dm = 0.0
+        self._minus_dm = 0.0
+
+        self._dx_values: list[float] = []
+        self._adx: float | None = None
+
+    def update(
+        self,
+        high: float,
+        low: float,
+        close: float,
+    ) -> float | None:
+        """Update ADX using one completed OHLC candle."""
+
+        if not all(
+            math.isfinite(value)
+            for value in (high, low, close)
+        ):
+            raise ValueError("ADX input prices must be finite.")
+
+        if high < low:
+            raise ValueError("Candle high cannot be below candle low.")
+
+        if self._prev_close is None:
+            self._prev_high = high
+            self._prev_low = low
+            self._prev_close = close
+            return None
+
+        assert self._prev_high is not None
+        assert self._prev_low is not None
+
+        up_move = high - self._prev_high
+        down_move = self._prev_low - low
+
+        plus_dm = (
+            up_move
+            if up_move > down_move and up_move > 0
+            else 0.0
+        )
+
+        minus_dm = (
+            down_move
+            if down_move > up_move and down_move > 0
+            else 0.0
+        )
+
+        true_range = max(
+            high - low,
+            abs(high - self._prev_close),
+            abs(low - self._prev_close),
+        )
+
+        self._prev_high = high
+        self._prev_low = low
+        self._prev_close = close
+
+        self._count += 1
+        period = self._period
+
+        if self._count <= period:
+            self._tr += true_range
+            self._plus_dm += plus_dm
+            self._minus_dm += minus_dm
+
+            if self._count < period:
+                return None
+
+        else:
+            self._tr = (
+                self._tr
+                - self._tr / period
+                + true_range
+            )
+
+            self._plus_dm = (
+                self._plus_dm
+                - self._plus_dm / period
+                + plus_dm
+            )
+
+            self._minus_dm = (
+                self._minus_dm
+                - self._minus_dm / period
+                + minus_dm
+            )
+
+        if self._tr <= 0:
+            dx = 0.0
+        else:
+            plus_di = 100.0 * self._plus_dm / self._tr
+            minus_di = 100.0 * self._minus_dm / self._tr
+
+            di_total = plus_di + minus_di
+
+            dx = (
+                100.0 * abs(plus_di - minus_di) / di_total
+                if di_total > 0
+                else 0.0
+            )
+
+        if self._adx is None:
+            self._dx_values.append(dx)
+
+            if len(self._dx_values) < period:
+                return None
+
+            self._adx = sum(self._dx_values) / period
+            self._dx_values.clear()
+
+        else:
+            self._adx = (
+                self._adx * (period - 1) + dx
+            ) / period
+
+        return self._adx
+
+
 @dataclass
 class _IndicatorState:
     """Independent indicator and signal state per symbol/timeframe."""
 
     rsi: RSI
     atr: ATR
+    adx: _ADX
 
     previous_rsi: float | None = None
     previous_atr: float | None = None
+
+    latest_adx: float | None = None
 
     trend_ema: float | None = None
     trend_ema_history: list[float] = field(default_factory=list)
@@ -48,19 +183,21 @@ class _IndicatorState:
 @register_strategy("rsi_reversal")
 class RSIReversalStrategy(BaseStrategy):
     """
-    RSI reversal with a directional trend-strength safeguard.
+    RSI reversal with EMA directional and ADX trend-strength filters.
 
     Long:
-        RSI recovers above the oversold threshold and the EMA slope
-        is not falling beyond the configured ATR-normalized tolerance.
+        RSI recovers above the oversold threshold.
+        EMA slope is not falling beyond the configured ATR tolerance.
+        ADX does not indicate an excessively strong trend.
 
     Short:
-        RSI falls below the overbought threshold and the EMA slope
-        is not rising beyond the configured ATR-normalized tolerance.
+        RSI falls below the overbought threshold.
+        EMA slope is not rising beyond the configured ATR tolerance.
+        ADX does not indicate an excessively strong trend.
 
     Risk:
-        Stop-loss and take-profit distances are derived from the
-        previous completed candle's ATR.
+        Stop-loss and take-profit distances use ATR from the
+        previous completed candle.
 
     Cooldown:
         Signals on the same symbol/timeframe are spaced apart by
@@ -69,16 +206,18 @@ class RSIReversalStrategy(BaseStrategy):
 
     definition = StrategyDefinition(
         name="rsi_reversal",
-        version="2.1.0",
+        version="2.2.0",
         description=(
             "RSI mean-reversion strategy with ATR risk levels, "
-            "EMA-slope filtering, and signal cooldown."
+            "EMA-slope filtering, ADX trend-strength filtering, "
+            "and signal cooldown."
         ),
         author="AQE",
         tags=(
             "mean-reversion",
             "rsi",
             "atr",
+            "adx",
             "trend-filter",
             "reversal",
         ),
@@ -93,17 +232,18 @@ class RSIReversalStrategy(BaseStrategy):
         "take_profit_atr": 1.5,
         "confidence": 0.70,
 
-        # Trend filter.
+        # Existing EMA trend filter.
         "trend_filter_enabled": True,
         "trend_ema_period": 50,
         "trend_slope_lookback": 5,
-
-        # Maximum adverse EMA movement tolerated, expressed as
-        # a multiple of the previous completed candle's ATR.
         "trend_slope_tolerance_atr": 0.05,
 
-        # Minimum signal spacing per symbol/timeframe.
-        # Zero disables the cooldown.
+        # ADX trend-strength filter.
+        "adx_filter_enabled": False,
+        "adx_period": 14,
+        "max_adx": 30.0,
+
+        # Signal spacing.
         "cooldown_bars": 4,
     }
 
@@ -119,7 +259,7 @@ class RSIReversalStrategy(BaseStrategy):
 
         parameters = {
             **self.DEFAULT_PARAMETERS,
-            **config.parameters,
+            **(config.parameters or {}),
         }
 
         self._rsi_period = int(parameters["rsi_period"])
@@ -131,9 +271,11 @@ class RSIReversalStrategy(BaseStrategy):
         self._stop_loss_atr = float(
             parameters["stop_loss_atr"]
         )
+
         self._take_profit_atr = float(
             parameters["take_profit_atr"]
         )
+
         self._confidence = float(parameters["confidence"])
 
         self._trend_filter_enabled = parameters[
@@ -148,12 +290,27 @@ class RSIReversalStrategy(BaseStrategy):
         self._trend_ema_period = int(
             parameters["trend_ema_period"]
         )
+
         self._trend_slope_lookback = int(
             parameters["trend_slope_lookback"]
         )
+
         self._trend_slope_tolerance_atr = float(
             parameters["trend_slope_tolerance_atr"]
         )
+
+        self._adx_filter_enabled = parameters[
+            "adx_filter_enabled"
+        ]
+
+        if not isinstance(self._adx_filter_enabled, bool):
+            raise ValueError(
+                "adx_filter_enabled must be a boolean."
+            )
+
+        self._adx_period = int(parameters["adx_period"])
+        self._max_adx = float(parameters["max_adx"])
+
         self._cooldown_bars = int(parameters["cooldown_bars"])
 
         if self._rsi_period <= 0:
@@ -206,9 +363,26 @@ class RSIReversalStrategy(BaseStrategy):
                 "trend_slope_lookback must be greater than zero."
             )
 
-        if self._trend_slope_tolerance_atr < 0:
+        if (
+            not math.isfinite(self._trend_slope_tolerance_atr)
+            or self._trend_slope_tolerance_atr < 0
+        ):
             raise ValueError(
-                "trend_slope_tolerance_atr cannot be negative."
+                "trend_slope_tolerance_atr must be finite "
+                "and non-negative."
+            )
+
+        if self._adx_period <= 0:
+            raise ValueError(
+                "adx_period must be greater than zero."
+            )
+
+        if (
+            not math.isfinite(self._max_adx)
+            or not 0 < self._max_adx <= 100
+        ):
+            raise ValueError(
+                "max_adx must be finite and between 0 and 100."
             )
 
         if self._cooldown_bars < 0:
@@ -230,7 +404,10 @@ class RSIReversalStrategy(BaseStrategy):
                     timeframe_name.strip().upper()
                 )
 
-                state = self._get_state(symbol, timeframe)
+                state = self._get_state(
+                    symbol,
+                    timeframe,
+                )
 
                 candles = await self.context.get_candles(
                     symbol=symbol,
@@ -238,6 +415,7 @@ class RSIReversalStrategy(BaseStrategy):
                     count=max(
                         self._rsi_period * 3,
                         self._atr_period * 3,
+                        self._adx_period * 4,
                         self._trend_ema_period
                         + self._trend_slope_lookback
                         + 10,
@@ -285,17 +463,21 @@ class RSIReversalStrategy(BaseStrategy):
             str(candle.timeframe).strip().upper()
         )
 
-        state = self._get_state(symbol, timeframe)
+        state = self._get_state(
+            symbol,
+            timeframe,
+        )
 
-        # Preserve ATR from the previously processed candle for
-        # risk distances and slope normalization.
+        # Preserve ATR from the previously processed candle.
         previous_atr = state.previous_atr
 
-        current_rsi, current_atr = self._update_indicators(
-            state,
-            candle.high,
-            candle.low,
-            candle.close,
+        current_rsi, current_atr, current_adx = (
+            self._update_indicators(
+                state,
+                candle.high,
+                candle.low,
+                candle.close,
+            )
         )
 
         previous_rsi = state.previous_rsi
@@ -307,6 +489,9 @@ class RSIReversalStrategy(BaseStrategy):
         if previous_rsi is None:
             return None
 
+        if not math.isfinite(current_rsi):
+            return None
+
         if not 0.0 <= current_rsi <= 100.0:
             return None
 
@@ -315,15 +500,19 @@ class RSIReversalStrategy(BaseStrategy):
         if state.last_signal_timestamp == timestamp:
             return None
 
+        # --------------------------------------------------------------
+        # RSI reversal detection
+        # --------------------------------------------------------------
+
         direction: SignalDirection | None = None
         reason: str | None = None
 
-        # RSI must cross back out of an extreme reading.
         if (
             previous_rsi <= self._oversold
             and current_rsi > self._oversold
         ):
             direction = SignalDirection.LONG
+
             reason = (
                 f"RSI recovered above oversold level "
                 f"({self._oversold:.2f})"
@@ -334,6 +523,7 @@ class RSIReversalStrategy(BaseStrategy):
             and current_rsi < self._overbought
         ):
             direction = SignalDirection.SHORT
+
             reason = (
                 f"RSI fell below overbought level "
                 f"({self._overbought:.2f})"
@@ -342,8 +532,22 @@ class RSIReversalStrategy(BaseStrategy):
         if direction is None:
             return None
 
-        # Avoid entering when EMA direction strongly contradicts
-        # the proposed reversal.
+        # --------------------------------------------------------------
+        # ADX trend-strength filter
+        # --------------------------------------------------------------
+
+        if self._adx_filter_enabled:
+            if (
+                current_adx is None
+                or not math.isfinite(current_adx)
+                or current_adx > self._max_adx
+            ):
+                return None
+
+        # --------------------------------------------------------------
+        # EMA directional trend filter
+        # --------------------------------------------------------------
+
         trend_slope = self._get_trend_slope(state)
 
         if self._trend_filter_enabled:
@@ -354,8 +558,10 @@ class RSIReversalStrategy(BaseStrategy):
             ):
                 return None
 
-        # Cooldown is local to each symbol/timeframe. It measures
-        # spacing between emitted signals, not position exit times.
+        # --------------------------------------------------------------
+        # Cooldown
+        # --------------------------------------------------------------
+
         if (
             self._cooldown_bars > 0
             and state.last_signal_bar_index is not None
@@ -366,28 +572,44 @@ class RSIReversalStrategy(BaseStrategy):
         ):
             return None
 
+        # --------------------------------------------------------------
+        # ATR-based risk calculations
+        # --------------------------------------------------------------
+
         entry_price = Decimal(str(candle.close))
         atr = Decimal(str(previous_atr))
 
         stop_distance = atr * Decimal(
             str(self._stop_loss_atr)
         )
+
         target_distance = atr * Decimal(
             str(self._take_profit_atr)
         )
 
-        if stop_distance <= 0 or target_distance <= 0:
+        if (
+            not stop_distance.is_finite()
+            or not target_distance.is_finite()
+            or stop_distance <= 0
+            or target_distance <= 0
+        ):
             return None
 
         if direction is SignalDirection.LONG:
             stop_loss = entry_price - stop_distance
             take_profit = entry_price + target_distance
+
         else:
             stop_loss = entry_price + stop_distance
             take_profit = entry_price - target_distance
 
-        risk_distance = abs(entry_price - stop_loss)
-        reward_distance = abs(take_profit - entry_price)
+        risk_distance = abs(
+            entry_price - stop_loss
+        )
+
+        reward_distance = abs(
+            take_profit - entry_price
+        )
 
         if risk_distance <= 0:
             return None
@@ -430,6 +652,14 @@ class RSIReversalStrategy(BaseStrategy):
                 ),
                 "trend_ema": state.trend_ema,
                 "trend_ema_slope": trend_slope,
+                "adx_filter_enabled": self._adx_filter_enabled,
+                "adx_period": self._adx_period,
+                "adx": current_adx,
+                "max_adx": (
+                    self._max_adx
+                    if self._adx_filter_enabled
+                    else None
+                ),
                 "cooldown_bars": self._cooldown_bars,
             },
         )
@@ -445,7 +675,6 @@ class RSIReversalStrategy(BaseStrategy):
 
         slope = self._get_trend_slope(state)
 
-        # Do not trade before enough trend history is available.
         if slope is None:
             return False
 
@@ -467,9 +696,7 @@ class RSIReversalStrategy(BaseStrategy):
     ) -> float | None:
         """Return the EMA change across the configured lookback."""
 
-        required_observations = (
-            self._trend_ema_period
-        )
+        required_observations = self._trend_ema_period
 
         required_history = (
             self._trend_slope_lookback + 1
@@ -493,7 +720,10 @@ class RSIReversalStrategy(BaseStrategy):
     ) -> _IndicatorState:
         """Get or create isolated indicator state."""
 
-        key = (symbol, timeframe)
+        key = (
+            symbol,
+            timeframe,
+        )
 
         state = self._states.get(key)
 
@@ -501,7 +731,9 @@ class RSIReversalStrategy(BaseStrategy):
             state = _IndicatorState(
                 rsi=RSI(self._rsi_period),
                 atr=ATR(self._atr_period),
+                adx=_ADX(self._adx_period),
             )
+
             self._states[key] = state
 
         return state
@@ -512,27 +744,76 @@ class RSIReversalStrategy(BaseStrategy):
         high: float | Decimal,
         low: float | Decimal,
         close: float | Decimal,
-    ) -> tuple[float, float]:
-        """Update RSI, ATR, and trend EMA from one candle."""
+    ) -> tuple[float, float | None, float | None]:
+        """Update RSI, ATR, ADX, and trend EMA from one candle."""
 
+        high_value = float(high)
+        low_value = float(low)
         close_value = float(close)
 
-        rsi_value = state.rsi.update(close_value)
+        if not all(
+            math.isfinite(value)
+            for value in (
+                high_value,
+                low_value,
+                close_value,
+            )
+        ):
+            raise ValueError(
+                "Candle OHLC values must be finite."
+            )
+
+        if high_value < low_value:
+            raise ValueError(
+                "Candle high cannot be below candle low."
+            )
+
+        rsi_value = state.rsi.update(
+            close_value
+        )
 
         atr_value = state.atr.update(
-            high=float(high),
-            low=float(low),
+            high=high_value,
+            low=low_value,
             close=close_value,
         )
 
         if atr_value is not None:
-            state.previous_atr = float(atr_value)
+            atr_float = float(atr_value)
 
-        # Incremental EMA avoids requiring another indicator dependency.
-        alpha = 2.0 / (self._trend_ema_period + 1.0)
+            if (
+                math.isfinite(atr_float)
+                and atr_float >= 0
+            ):
+                state.previous_atr = atr_float
+
+        # --------------------------------------------------------------
+        # ADX
+        # --------------------------------------------------------------
+
+        adx_value = state.adx.update(
+            high_value,
+            low_value,
+            close_value,
+        )
+
+        if (
+            adx_value is not None
+            and math.isfinite(adx_value)
+        ):
+            state.latest_adx = adx_value
+
+        # --------------------------------------------------------------
+        # Trend EMA
+        # --------------------------------------------------------------
+
+        alpha = 2.0 / (
+            self._trend_ema_period + 1.0
+        )
 
         if state.trend_ema is None:
             state.trend_ema = close_value
+
         else:
             state.trend_ema += alpha * (
                 close_value - state.trend_ema
@@ -541,7 +822,9 @@ class RSIReversalStrategy(BaseStrategy):
         state.trend_observations += 1
         state.bars_processed += 1
 
-        state.trend_ema_history.append(state.trend_ema)
+        state.trend_ema_history.append(
+            state.trend_ema
+        )
 
         max_history = self._trend_slope_lookback + 1
 
@@ -551,6 +834,7 @@ class RSIReversalStrategy(BaseStrategy):
         return (
             rsi_value,
             atr_value,
+            state.latest_adx,
         )
 
 

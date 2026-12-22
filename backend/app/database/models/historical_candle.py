@@ -1,3 +1,4 @@
+
 from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -9,7 +10,7 @@ from sqlalchemy import (
     Index,
     Numeric,
     String,
-    UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -23,19 +24,31 @@ class HistoricalCandle(UUIDMixin, TimestampMixin, Base):
     """
     Persisted historical OHLCV candle.
 
-    Historical candles are associated with the canonical Symbol rather
-    than AccountSymbol. Broker-specific symbol names are only used when
-    retrieving the data from the MT5 bridge.
+    Each candle belongs to a canonical Symbol and, when its source is
+    known, to the account-specific AccountSymbol used to acquire it.
+
+    account_symbol_id is nullable to preserve legacy candles whose
+    broker/account source cannot be reliably identified.
     """
 
     __tablename__ = "historical_candles"
 
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_historical_candle_source_timeframe_timestamp",
+            "account_symbol_id",
+            "timeframe",
+            "timestamp",
+            unique=True,
+            postgresql_where=text("account_symbol_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_historical_candle_legacy_symbol_timeframe_timestamp",
             "symbol_id",
             "timeframe",
             "timestamp",
-            name="uq_historical_candle_symbol_timeframe_timestamp",
+            unique=True,
+            postgresql_where=text("account_symbol_id IS NULL"),
         ),
         Index(
             "ix_historical_candles_symbol_timeframe_timestamp",
@@ -51,6 +64,14 @@ class HistoricalCandle(UUIDMixin, TimestampMixin, Base):
             ondelete="CASCADE",
         ),
         nullable=False,
+    )
+
+    account_symbol_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "account_symbols.id",
+            ondelete="CASCADE",
+        ),
+        nullable=True,
     )
 
     timeframe: Mapped[str] = mapped_column(

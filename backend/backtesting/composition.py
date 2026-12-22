@@ -63,6 +63,11 @@ AccountLeverageFactory = Callable[
     Decimal | Awaitable[Decimal],
 ]
 
+AccountIdentityFactory = Callable[
+    [BacktestConfig],
+    tuple[str, str] | Awaitable[tuple[str, str]],
+]
+
 
 StrategyConfigFactory = Callable[
     [BacktestConfig],
@@ -193,6 +198,7 @@ class BacktestComposition:
     strategy_config_factory: StrategyConfigFactory
 
     selected_symbols_factory: SelectedSymbolsFactory
+    account_identity_factory: AccountIdentityFactory | None = None
 
     historical_data_backfill: HistoricalDataBackfill | None = None
 
@@ -312,6 +318,52 @@ class BacktestComposition:
             ) from exc
 
         # ==============================================================
+        # 1A. Resolve account broker identity
+        # ==============================================================
+
+        try:
+            if self.account_identity_factory is not None:
+                identity = await self._resolve(
+                    self.account_identity_factory,
+                    config,
+                )
+
+                if not isinstance(identity, (tuple, list)) or len(identity) != 2:
+                    raise TypeError(
+                        "Account identity factory must return " "(broker, server).",
+                    )
+
+                raw_broker, raw_server = identity
+
+                if (
+                    not isinstance(raw_broker, str)
+                    or not raw_broker.strip()
+                    or not isinstance(raw_server, str)
+                    or not raw_server.strip()
+                ):
+                    raise ValueError(
+                        "Resolved broker and server must be non-empty strings.",
+                    )
+
+                resolved_broker = raw_broker.strip().upper()
+                resolved_broker_server = raw_server.strip()
+
+            else:
+                resolved_broker = config.broker
+                resolved_broker_server = config.broker_server
+
+        except Exception as exc:
+            logger.exception(
+                "Failed to resolve account broker identity. " "account_id=%s",
+                config.account_id,
+            )
+
+            raise BacktestCompositionError(
+                "Failed to resolve broker identity "
+                f"for account '{config.account_id}': "
+                f"{type(exc).__name__}: {exc}",
+            ) from exc
+        # ==============================================================
         # 2. Resolve account trading universe and symbol metadata
         # ==============================================================
 
@@ -392,6 +444,8 @@ class BacktestComposition:
                 resolved_contract_sizes=resolved_contract_sizes,
                 resolved_symbol_specifications=(resolved_symbol_specifications),
                 config_field_names=config_field_names,
+                resolved_broker=resolved_broker,
+                resolved_broker_server=resolved_broker_server,
             )
 
         except Exception as exc:
@@ -527,6 +581,8 @@ class BacktestComposition:
                 resolved_contract_sizes=resolved_contract_sizes,
                 resolved_symbol_specifications=(resolved_symbol_specifications),
                 config_field_names=config_field_names,
+                resolved_broker=resolved_broker,
+                resolved_broker_server=resolved_broker_server,
             )
 
         except Exception as exc:
@@ -615,7 +671,7 @@ class BacktestComposition:
         try:
             # ==========================================================
             # 12. Bootstrap the strategy registry
-            # ==========================================================
+            # ==============================================================
 
             bootstrap_result = await strategy_bootstrap.start()
 
@@ -816,6 +872,8 @@ class BacktestComposition:
             BacktestSymbolSpecification,
         ],
         config_field_names: set[str],
+        resolved_broker: str | None,
+        resolved_broker_server: str | None,
     ) -> BacktestConfig:
         """
         Build an intermediate BacktestConfig containing the resolved
@@ -833,6 +891,8 @@ class BacktestComposition:
         values: dict[str, Any] = {
             "leverage": resolved_leverage,
             "symbols": resolved_symbols,
+            "broker": resolved_broker,
+            "broker_server": resolved_broker_server,
         }
 
         if "contract_sizes" in config_field_names:
@@ -859,6 +919,8 @@ class BacktestComposition:
             BacktestSymbolSpecification,
         ],
         config_field_names: set[str],
+        resolved_broker: str | None,
+        resolved_broker_server: str | None,
     ) -> BacktestConfig:
         """
         Construct the immutable account-level BacktestConfig.
@@ -894,6 +956,8 @@ class BacktestComposition:
             "symbols": resolved_symbols,
             "timeframes": resolved_timeframes,
             "leverage": resolved_leverage,
+            "broker": resolved_broker,
+            "broker_server": resolved_broker_server,
         }
 
         if "contract_sizes" in config_field_names:
@@ -1220,6 +1284,8 @@ class BacktestComposition:
             BacktestSymbolSpecification(
                 symbol="XAUUSD",
                 broker_symbol="XAUUSD.s",
+                broker_path="Metals M\\\\XAUUSD.s",
+                asset_class="METALS",
                 digits=2,
                 point=Decimal("0.01"),
                 contract_size=Decimal("100"),
@@ -1276,6 +1342,8 @@ class BacktestComposition:
                 normalized_specification = cls._build_normalized_symbol_specification(
                     symbol=raw_symbol,
                     broker_symbol=value.broker_symbol,
+                    broker_path=value.broker_path,
+                    asset_class=value.asset_class,
                     digits=value.digits,
                     point=value.point,
                     tick_size=value.tick_size,
@@ -1284,6 +1352,12 @@ class BacktestComposition:
                     volume_max=value.max_volume,
                     volume_step=value.volume_step,
                 )
+
+                if normalized_specification is not None:
+                    normalized_specification = replace(
+                        normalized_specification,
+                        account_symbol_id=value.account_symbol_id,
+                    )
 
             elif isinstance(
                 value,
@@ -1373,6 +1447,8 @@ class BacktestComposition:
         All metadata is deliberately preserved:
 
             - broker_symbol
+            - broker_path
+            - asset_class
             - digits
             - point
             - tick_size
@@ -1416,6 +1492,8 @@ class BacktestComposition:
             normalized_specification = cls._build_normalized_symbol_specification(
                 symbol=symbol,
                 broker_symbol=specification.broker_symbol,
+                broker_path=specification.broker_path,
+                asset_class=specification.asset_class,
                 digits=specification.digits,
                 point=specification.point,
                 tick_size=specification.tick_size,
@@ -1431,6 +1509,11 @@ class BacktestComposition:
                     "contains no usable metadata.",
                 )
 
+            normalized_specification = replace(
+                normalized_specification,
+                account_symbol_id=specification.account_symbol_id,
+            )
+
             normalized[symbol] = normalized_specification
 
         return normalized
@@ -1441,6 +1524,8 @@ class BacktestComposition:
         *,
         symbol: str,
         broker_symbol: str | None,
+        broker_path: str | None,
+        asset_class: str | None,
         digits: int | None,
         point: Decimal | None,
         tick_size: Decimal | None,
@@ -1455,12 +1540,55 @@ class BacktestComposition:
         This is the important metadata-preservation boundary between the
         application account-symbol model and the backtesting domain.
 
+        The specification preserves:
+
+            - canonical symbol
+            - broker symbol
+            - broker path
+            - asset class
+            - trading precision
+            - contract and volume metadata
+
         A specification containing no metadata is represented by ``None``.
         This allows a plain string symbol to remain backwards compatible.
         """
 
+        normalized_broker_path: str | None = None
+
+        if broker_path is not None:
+            if not isinstance(
+                broker_path,
+                str,
+            ):
+                raise BacktestCompositionError(
+                    f"broker_path for symbol {symbol!r} must be a string.",
+                )
+
+            normalized_broker_path = broker_path.strip() or None
+
+        normalized_asset_class: str | None = None
+
+        if asset_class is not None:
+            asset_class = getattr(
+                asset_class,
+                "value",
+                asset_class,
+            )
+
+            if not isinstance(
+                asset_class,
+                str,
+            ):
+                raise BacktestCompositionError(
+                    f"asset_class for symbol {symbol!r} must be a string.",
+                )
+
+            normalized_asset_class = asset_class.strip().upper() or None
+
         if (
             broker_symbol is None
+            and normalized_broker_path is None
+            and normalized_asset_class is None
             and digits is None
             and point is None
             and tick_size is None
@@ -1581,6 +1709,8 @@ class BacktestComposition:
         return BacktestSymbolSpecification(
             symbol=symbol,
             broker_symbol=normalized_broker_symbol,
+            broker_path=normalized_broker_path,
+            asset_class=normalized_asset_class,
             digits=normalized_digits,
             point=normalized_point,
             tick_size=normalized_tick_size,
@@ -1848,4 +1978,5 @@ __all__ = [
     "SelectedSymbol",
     "SelectedSymbolsFactory",
     "StrategyConfigFactory",
+    "AccountIdentityFactory",
 ]

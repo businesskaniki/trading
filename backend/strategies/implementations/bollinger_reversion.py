@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from statistics import median
 from typing import Any
 
 from app.market_data.models import MarketCandle
@@ -67,7 +69,6 @@ class _ADX:
             self._prev_close = close
             return None
 
-        # These values are initialized together with _prev_close.
         assert self._prev_high is not None
         assert self._prev_low is not None
 
@@ -136,6 +137,8 @@ class _IndicatorState:
     atr: ATR
     adx: _ADX
 
+    atr_history: deque[float]
+
     latest_atr: float | None = None
     latest_adx: float | None = None
 
@@ -154,7 +157,7 @@ class _IndicatorState:
 @register_strategy("bollinger_reversion")
 class BollingerReversionStrategy(BaseStrategy):
     """
-    Bollinger Band mean-reversion strategy, version 3.1.0.
+    Bollinger Band mean-reversion strategy with volatility protection.
 
     Long:
         - The previous close was at or below the previous lower band.
@@ -168,6 +171,8 @@ class BollingerReversionStrategy(BaseStrategy):
 
     Filters:
         - Optional ADX regime filter.
+        - Optional relative ATR expansion filter.
+        - Optional abnormal candle-range protection.
         - Minimum number of candles between consecutive signals.
         - Configurable minimum reward/risk ratio.
         - Optional minimum stop distance.
@@ -179,13 +184,9 @@ class BollingerReversionStrategy(BaseStrategy):
 
     Historical-data safety:
         - BACKTEST and REPLAY modes do not warm indicators using an
-          unbounded historical query during initialization. Such a query
-          could return candles later than the backtest start.
-        - In those modes, indicators warm up from the candles delivered
-          by the simulation.
-        - Live/paper modes may warm up from historical candles, provided
-          the context's historical query returns data preceding the
-          live stream.
+          unbounded historical query during initialization.
+        - In those modes, indicators warm up from simulation candles.
+        - Live/paper modes may warm up from historical candles.
 
     max_holding_candles is emitted as metadata only. The downstream
     execution/backtest engine must implement time-based position exits
@@ -194,10 +195,11 @@ class BollingerReversionStrategy(BaseStrategy):
 
     definition = StrategyDefinition(
         name="bollinger_reversion",
-        version="3.1.0",
+        version="3.2.0",
         description=(
             "Bollinger Band mean-reversion with directional candle "
-            "confirmation, ADX regime filtering, signal cooldown, "
+            "confirmation, ADX regime filtering, relative ATR volatility "
+            "protection, abnormal candle-range filtering, signal cooldown, "
             "ATR-based stops, and mean-reversion targets."
         ),
         author="AQE",
@@ -206,6 +208,8 @@ class BollingerReversionStrategy(BaseStrategy):
             "bollinger",
             "atr",
             "adx",
+            "volatility",
+            "news-spike-filter",
             "candle-confirmation",
         ),
     )
@@ -226,6 +230,12 @@ class BollingerReversionStrategy(BaseStrategy):
         "min_stop_distance": 0.0,
         "price_digits": None,
         "max_holding_candles": None,
+        # Relative volatility protection.
+        "volatility_filter_enabled": True,
+        "volatility_lookback": 20,
+        "max_atr_expansion_ratio": 1.5,
+        # News-spike / abnormal candle protection.
+        "max_candle_range_atr": 2.5,
     }
 
     def __init__(
@@ -265,6 +275,14 @@ class BollingerReversionStrategy(BaseStrategy):
         self._max_adx = float(parameters["max_adx"])
         self._cooldown_candles = int(parameters["cooldown_candles"])
 
+        self._volatility_filter_enabled = parameters["volatility_filter_enabled"]
+        self._volatility_lookback = int(parameters["volatility_lookback"])
+        self._max_atr_expansion_ratio = float(parameters["max_atr_expansion_ratio"])
+        self._max_candle_range_atr = float(parameters["max_candle_range_atr"])
+
+        if not isinstance(self._volatility_filter_enabled, bool):
+            raise ValueError("volatility_filter_enabled must be a boolean.")
+
         try:
             self._min_stop_distance = Decimal(str(parameters["min_stop_distance"]))
         except Exception as exc:
@@ -277,6 +295,7 @@ class BollingerReversionStrategy(BaseStrategy):
             if parameters["price_digits"] is None
             else int(parameters["price_digits"])
         )
+
         self._max_holding_candles = (
             None
             if parameters["max_holding_candles"] is None
@@ -304,6 +323,8 @@ class BollingerReversionStrategy(BaseStrategy):
             "minimum_reward_risk": self._minimum_reward_risk,
             "confidence": self._confidence,
             "max_adx": self._max_adx,
+            "max_atr_expansion_ratio": self._max_atr_expansion_ratio,
+            "max_candle_range_atr": self._max_candle_range_atr,
         }
 
         for name, value in finite_parameters.items():
@@ -341,6 +362,15 @@ class BollingerReversionStrategy(BaseStrategy):
             raise ValueError("price_digits must be between 0 and 10.")
         if self._max_holding_candles is not None and self._max_holding_candles < 1:
             raise ValueError("max_holding_candles must be at least 1.")
+
+        if self._volatility_lookback < 2:
+            raise ValueError("volatility_lookback must be at least 2.")
+
+        if self._max_atr_expansion_ratio < 1.0:
+            raise ValueError("max_atr_expansion_ratio must be at least 1.0.")
+
+        if self._max_candle_range_atr <= 0:
+            raise ValueError("max_candle_range_atr must be greater than zero.")
 
     # ------------------------------------------------------------------
     # Mode and lifecycle
@@ -416,6 +446,7 @@ class BollingerReversionStrategy(BaseStrategy):
                         self._bollinger_period * 3,
                         self._atr_period * 3,
                         self._adx_period * 4,
+                        self._volatility_lookback * 3,
                         100,
                     ),
                 )
@@ -485,8 +516,9 @@ class BollingerReversionStrategy(BaseStrategy):
 
         state.last_candle_time = timestamp
 
-        # Capture the preceding ATR before incorporating this candle.
+        # Capture ATR and volatility baseline before incorporating this candle.
         atr_before = state.latest_atr
+        atr_baseline = self._recent_atr_baseline(state)
 
         bands, current_atr, current_adx = self._update_indicators(
             state,
@@ -500,6 +532,19 @@ class BollingerReversionStrategy(BaseStrategy):
         previous_lower = state.previous_lower
 
         current_close = float(candle.close)
+        current_high = float(candle.high)
+        current_low = float(candle.low)
+
+        # Calculate the current candle's true range against the
+        # previously completed close.
+        candle_true_range = current_high - current_low
+
+        if previous_close is not None:
+            candle_true_range = max(
+                candle_true_range,
+                abs(current_high - previous_close),
+                abs(current_low - previous_close),
+            )
 
         # If bands are not valid yet, clear signal references rather than
         # accidentally crossing from a previous invalid indicator state.
@@ -528,7 +573,13 @@ class BollingerReversionStrategy(BaseStrategy):
         ):
             return None
 
-        # Require a valid ADX reading when the regime filter is enabled.
+        if current_atr is None or not math.isfinite(current_atr) or current_atr <= 0:
+            return None
+
+        # --------------------------------------------------------------
+        # ADX regime filter
+        # --------------------------------------------------------------
+
         if self._adx_filter:
             if current_adx is None or not math.isfinite(current_adx):
                 return None
@@ -536,8 +587,44 @@ class BollingerReversionStrategy(BaseStrategy):
             if current_adx > self._max_adx:
                 return None
 
-        # A cooldown of N means N full candles after the last signal must
-        # pass before another signal can be emitted.
+        # --------------------------------------------------------------
+        # Relative volatility expansion filter
+        # --------------------------------------------------------------
+
+        atr_expansion_ratio: float | None = None
+        candle_range_atr = candle_true_range / atr_before
+
+        if self._volatility_filter_enabled:
+            # Require enough completed ATR observations to establish
+            # a reliable volatility baseline.
+            if (
+                atr_baseline is None
+                or not math.isfinite(atr_baseline)
+                or atr_baseline <= 0
+            ):
+                return None
+
+            atr_expansion_ratio = current_atr / atr_baseline
+
+            if not math.isfinite(atr_expansion_ratio):
+                return None
+
+            # Avoid mean-reversion entries while volatility is
+            # expanding substantially beyond its recent baseline.
+            if atr_expansion_ratio > self._max_atr_expansion_ratio:
+                return None
+
+            # Avoid chasing exceptionally large single-candle moves.
+            if (
+                not math.isfinite(candle_range_atr)
+                or candle_range_atr > self._max_candle_range_atr
+            ):
+                return None
+
+        # --------------------------------------------------------------
+        # Cooldown
+        # --------------------------------------------------------------
+
         if state.candles_since_signal <= self._cooldown_candles:
             return None
 
@@ -689,6 +776,7 @@ class BollingerReversionStrategy(BaseStrategy):
             confidence=confidence,
             reason=reason,
             metadata={
+                "strategy_version": self.definition.version,
                 "middle_band": float(bands.middle),
                 "upper_band": float(bands.upper),
                 "lower_band": float(bands.lower),
@@ -712,6 +800,23 @@ class BollingerReversionStrategy(BaseStrategy):
                 "current_close": current_close,
                 "previous_upper_band": previous_upper,
                 "previous_lower_band": previous_lower,
+                # Volatility diagnostics.
+                "volatility_filter_enabled": (self._volatility_filter_enabled),
+                "volatility_lookback": self._volatility_lookback,
+                "atr_baseline": atr_baseline,
+                "atr_expansion_ratio": atr_expansion_ratio,
+                "max_atr_expansion_ratio": (
+                    self._max_atr_expansion_ratio
+                    if self._volatility_filter_enabled
+                    else None
+                ),
+                "candle_true_range": candle_true_range,
+                "candle_range_atr": candle_range_atr,
+                "max_candle_range_atr": (
+                    self._max_candle_range_atr
+                    if self._volatility_filter_enabled
+                    else None
+                ),
             },
         )
 
@@ -737,10 +842,29 @@ class BollingerReversionStrategy(BaseStrategy):
                 ),
                 atr=ATR(self._atr_period),
                 adx=_ADX(self._adx_period),
+                atr_history=deque(
+                    maxlen=self._volatility_lookback,
+                ),
             )
             self._states[key] = state
 
         return state
+
+    def _recent_atr_baseline(
+        self,
+        state: _IndicatorState,
+    ) -> float | None:
+        """Return the median ATR from preceding completed candles."""
+
+        if len(state.atr_history) < self._volatility_lookback:
+            return None
+
+        baseline = float(median(state.atr_history))
+
+        if not math.isfinite(baseline) or baseline <= 0:
+            return None
+
+        return baseline
 
     @staticmethod
     def _bands_ready(bands: Any) -> bool:
@@ -774,8 +898,8 @@ class BollingerReversionStrategy(BaseStrategy):
         quantum = Decimal(1).scaleb(-self._price_digits)
         return value.quantize(quantum)
 
-    @staticmethod
     def _update_indicators(
+        self,
         state: _IndicatorState,
         high: float | Decimal,
         low: float | Decimal,
@@ -784,8 +908,9 @@ class BollingerReversionStrategy(BaseStrategy):
         """
         Update Bollinger Bands, ATR, and ADX with one candle.
 
-        on_candle captures state.latest_atr before this call, ensuring
-        trade construction uses the ATR from the preceding candle.
+        on_candle captures state.latest_atr and the ATR baseline before
+        this call, ensuring trade construction and volatility checks use
+        information from preceding completed candles.
         """
 
         high_value = float(high)
@@ -818,6 +943,9 @@ class BollingerReversionStrategy(BaseStrategy):
 
             if math.isfinite(atr_float) and atr_float >= 0:
                 state.latest_atr = atr_float
+
+                if atr_float > 0:
+                    state.atr_history.append(atr_float)
 
         adx_value = state.adx.update(
             high_value,

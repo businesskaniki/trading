@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.database.models.account_symbol import AccountSymbol
 from app.database.models.historical_candle import HistoricalCandle
 from app.database.models.symbol import Symbol
+from app.database.models.trading_account import TradingAccount
 from app.repositories.historical_candle_repository import (
     HistoricalCandleRepository,
 )
@@ -72,8 +73,8 @@ class HistoricalDataService:
     AccountSymbol.enabled is the source of truth for which symbols
     should receive historical data.
 
-    Historical candles are stored canonically against Symbol rather
-    than AccountSymbol.
+    Historical candles retain their canonical Symbol identity and
+    also store the AccountSymbol source used to acquire them.
 
     There are two distinct synchronization modes:
 
@@ -110,8 +111,13 @@ class HistoricalDataService:
         - the canonical Symbol is explicitly loaded with await;
         - each successful symbol gets its own transaction.
 
-    This prevents the backtest loader from being the first component
-    to discover that historical preparation silently failed.
+    Each persisted candle is associated with the exact AccountSymbol
+    used for the broker request. This prevents data from different
+    broker accounts from being mixed.
+
+    Every historical candle request also carries the expected MT5
+    login and server. The bridge verifies that identity under its
+    shared MT5 API lock immediately before retrieving the candles.
     """
 
     # ==================================================================
@@ -139,6 +145,93 @@ class HistoricalDataService:
         self.bridge_service = bridge_service
 
     # ==================================================================
+    # MT5 ACCOUNT IDENTITY
+    # ==================================================================
+
+    async def _assert_bridge_account_matches(
+        self,
+        session: AsyncSession,
+        account_id: UUID,
+    ) -> tuple[int, str]:
+        """
+        Ensure the active MT5 bridge belongs to the requested account.
+
+        Return the expected login and server from the TradingAccount.
+        These values are passed with every historical candle request
+        so the bridge can independently verify the active terminal.
+        """
+
+        account = await session.get(
+            TradingAccount,
+            account_id,
+        )
+
+        if account is None:
+            raise ValueError(
+                f"Trading account not found: {account_id}",
+            )
+
+        try:
+            bridge_status = await self.bridge_service.status()
+
+        except Exception as exc:
+            reason = _get_bridge_unavailable_reason(exc)
+
+            raise RuntimeError(
+                "Historical data acquisition blocked because "
+                "the MT5 bridge account identity could not be verified. "
+                f"{reason or 'Bridge status unavailable.'}"
+            ) from exc
+
+        if not isinstance(bridge_status, dict):
+            raise RuntimeError(
+                "Historical data acquisition blocked: "
+                "invalid MT5 bridge status response.",
+            )
+
+        if (
+            bridge_status.get("connected") is not True
+            or bridge_status.get("terminal_connected") is not True
+        ):
+            raise RuntimeError(
+                "Historical data acquisition blocked: "
+                "MT5 bridge is not connected to a verified terminal.",
+            )
+
+        actual_login = bridge_status.get("login")
+        actual_server = bridge_status.get("server")
+
+        if actual_login is None or not actual_server:
+            raise RuntimeError(
+                "Historical data acquisition blocked: "
+                "MT5 bridge account identity is incomplete.",
+            )
+
+        login_matches = str(actual_login).strip() == str(account.login).strip()
+
+        server_matches = (
+            str(actual_server).strip().casefold()
+            == str(account.server).strip().casefold()
+        )
+
+        if not login_matches or not server_matches:
+            logger.error(
+                "Historical data acquisition blocked because the "
+                "active MT5 account does not match the requested "
+                "trading account. account_id=%s",
+                account_id,
+            )
+
+            raise RuntimeError(
+                "Historical data acquisition blocked: "
+                "MT5 bridge account does not match the requested "
+                "TradingAccount. Verify the active account and server "
+                "before retrying.",
+            )
+
+        return int(account.login), str(account.server).strip()
+
+    # ==================================================================
     # PUBLIC SYNCHRONIZATION API
     # ==================================================================
 
@@ -154,7 +247,8 @@ class HistoricalDataService:
         Initial synchronization retrieves the latest `count` candles.
 
         Incremental synchronization starts immediately after the latest
-        persisted candle and continues through the current UTC time.
+        persisted candle for the same AccountSymbol and continues
+        through the current UTC time.
         """
 
         timeframe = self._normalize_timeframe(timeframe)
@@ -163,6 +257,11 @@ class HistoricalDataService:
             raise ValueError("count must be greater than zero.")
 
         async with self.session_factory() as session:
+            expected_login, expected_server = await self._assert_bridge_account_matches(
+                session=session,
+                account_id=account_id,
+            )
+
             account_symbols = await self._get_selected_symbols(
                 session=session,
                 account_id=account_id,
@@ -176,6 +275,8 @@ class HistoricalDataService:
                     account_symbol=account_symbol,
                     timeframe=timeframe,
                     count=count,
+                    expected_login=expected_login,
+                    expected_server=expected_server,
                 )
 
                 results.append(result)
@@ -263,6 +364,11 @@ class HistoricalDataService:
         # --------------------------------------------------------------
 
         async with self.session_factory() as session:
+            expected_login, expected_server = await self._assert_bridge_account_matches(
+                session=session,
+                account_id=account_id,
+            )
+
             account_symbols = await self._get_selected_symbols(
                 session=session,
                 account_id=account_id,
@@ -300,6 +406,8 @@ class HistoricalDataService:
                         start=start,
                         end=end,
                         chunk_delta=chunk_delta,
+                        expected_login=expected_login,
+                        expected_server=expected_server,
                     )
 
                     results.append(result)
@@ -434,6 +542,11 @@ class HistoricalDataService:
             )
 
         async with self.session_factory() as session:
+            expected_login, expected_server = await self._assert_bridge_account_matches(
+                session=session,
+                account_id=account_id,
+            )
+
             account_symbol = await self._get_selected_symbol_from_session(
                 session=session,
                 account_id=account_id,
@@ -447,6 +560,8 @@ class HistoricalDataService:
                 start=start,
                 end=end,
                 chunk_delta=timedelta(days=chunk_days),
+                expected_login=expected_login,
+                expected_server=expected_server,
             )
 
             if self._is_non_fatal_backfill_status(
@@ -470,6 +585,8 @@ class HistoricalDataService:
         start: datetime,
         end: datetime,
         chunk_delta: timedelta,
+        expected_login: int,
+        expected_server: str,
     ) -> dict:
         """
         Backfill one enabled AccountSymbol.
@@ -482,8 +599,8 @@ class HistoricalDataService:
             [start, end)
 
         Empty bridge responses are tolerated only when the entire
-        chunk contains no normal weekday period. This covers normal
-        weekend-only intervals such as Saturday -> Sunday or
+        chunk contains no normal weekday trading period. This covers
+        normal weekend-only intervals such as Saturday -> Sunday or
         Sunday -> Monday.
 
         Empty responses for chunks containing weekdays remain fatal.
@@ -524,7 +641,7 @@ class HistoricalDataService:
         try:
             if not broker_symbol:
                 raise ValueError(
-                    f"AccountSymbol '{account_symbol.id}' has no " "broker symbol.",
+                    f"AccountSymbol '{account_symbol.id}' has no broker symbol.",
                 )
 
             logger.info(
@@ -560,6 +677,8 @@ class HistoricalDataService:
                     timeframe=timeframe,
                     start=current_start,
                     end=chunk_end,
+                    expected_login=expected_login,
+                    expected_server=expected_server,
                 )
 
                 received = len(candles)
@@ -620,6 +739,7 @@ class HistoricalDataService:
                     normalized = self._normalize_candles(
                         candles=candles,
                         symbol_id=symbol.id,
+                        account_symbol_id=account_symbol.id,
                         timeframe=timeframe,
                     )
 
@@ -696,9 +816,7 @@ class HistoricalDataService:
             # ----------------------------------------------------------
 
             if total_candidates == 0:
-                if chunks_requested > 0 and (
-                    chunks_closed_market == chunks_without_data
-                ):
+                if chunks_requested > 0 and chunks_closed_market == chunks_without_data:
                     logger.info(
                         "Historical backfill completed with no market "
                         "activity in requested range | "
@@ -875,9 +993,7 @@ class HistoricalDataService:
             return not us_equity_session_overlaps(start, end)
 
         current_day = start.date()
-        final_day = (
-            end - timedelta(microseconds=1)
-        ).date()
+        final_day = (end - timedelta(microseconds=1)).date()
 
         while current_day <= final_day:
             if current_day.weekday() < 5:
@@ -897,6 +1013,8 @@ class HistoricalDataService:
         account_symbol: AccountSymbol,
         timeframe: str,
         count: int,
+        expected_login: int,
+        expected_server: str,
     ) -> dict:
         """
         Synchronize historical data for one enabled AccountSymbol.
@@ -926,6 +1044,7 @@ class HistoricalDataService:
                 repository=repository,
                 symbol_id=symbol.id,
                 timeframe=timeframe,
+                account_symbol_id=account_symbol.id,
             )
 
             # ----------------------------------------------------------
@@ -937,6 +1056,8 @@ class HistoricalDataService:
                     symbol=account_symbol.broker_symbol,
                     timeframe=timeframe,
                     count=count,
+                    expected_login=expected_login,
+                    expected_server=expected_server,
                 )
 
                 if not candles:
@@ -948,6 +1069,7 @@ class HistoricalDataService:
                 normalized = self._normalize_candles(
                     candles=candles,
                     symbol_id=symbol.id,
+                    account_symbol_id=account_symbol.id,
                     timeframe=timeframe,
                 )
 
@@ -963,6 +1085,7 @@ class HistoricalDataService:
 
                 return {
                     "status": "success",
+                    "account_symbol_id": account_symbol.id,
                     "symbol_id": symbol.id,
                     "symbol": symbol.name,
                     "broker_symbol": account_symbol.broker_symbol,
@@ -993,6 +1116,7 @@ class HistoricalDataService:
             if next_timestamp > now:
                 return {
                     "status": "success",
+                    "account_symbol_id": account_symbol.id,
                     "symbol_id": symbol.id,
                     "symbol": symbol.name,
                     "broker_symbol": account_symbol.broker_symbol,
@@ -1014,11 +1138,14 @@ class HistoricalDataService:
                 timeframe=timeframe,
                 start=next_timestamp,
                 end=now,
+                expected_login=expected_login,
+                expected_server=expected_server,
             )
 
             if not candles:
                 return {
                     "status": "success",
+                    "account_symbol_id": account_symbol.id,
                     "symbol_id": symbol.id,
                     "symbol": symbol.name,
                     "broker_symbol": account_symbol.broker_symbol,
@@ -1038,6 +1165,7 @@ class HistoricalDataService:
             normalized = self._normalize_candles(
                 candles=candles,
                 symbol_id=symbol.id,
+                account_symbol_id=account_symbol.id,
                 timeframe=timeframe,
             )
 
@@ -1063,6 +1191,7 @@ class HistoricalDataService:
 
             return {
                 "status": "success",
+                "account_symbol_id": account_symbol.id,
                 "symbol_id": symbol.id,
                 "symbol": symbol.name,
                 "broker_symbol": account_symbol.broker_symbol,
@@ -1102,6 +1231,7 @@ class HistoricalDataService:
 
             return {
                 "status": "failed",
+                "account_symbol_id": account_symbol.id,
                 "symbol_id": symbol.id,
                 "symbol": symbol.name,
                 "broker_symbol": account_symbol.broker_symbol,
@@ -1129,15 +1259,17 @@ class HistoricalDataService:
         repository: HistoricalCandleRepository,
         symbol_id: UUID,
         timeframe: str,
+        account_symbol_id: UUID,
     ) -> HistoricalCandle | None:
         """
-        Retrieve the newest persisted candle.
+        Retrieve the newest persisted candle for the exact account source.
         """
 
         candles = await repository.latest(
             symbol_id=symbol_id,
             timeframe=timeframe,
             limit=1,
+            account_symbol_id=account_symbol_id,
         )
 
         if not candles:
@@ -1287,11 +1419,35 @@ class HistoricalDataService:
             )
 
     # ==================================================================
-    # HISTORICAL DATA READ API
+    # ACCOUNT-SCOPED HISTORICAL DATA READ API
     # ==================================================================
+
+    @staticmethod
+    async def _get_account_symbol_id(
+        *,
+        session: AsyncSession,
+        account_id: UUID,
+        symbol_id: UUID,
+    ) -> UUID | None:
+        """
+        Resolve the account-specific source for a canonical symbol.
+
+        Disabled mappings remain readable so existing historical data
+        can still be retrieved. No other account's source is considered.
+        """
+
+        result = await session.execute(
+            select(AccountSymbol.id).where(
+                AccountSymbol.account_id == account_id,
+                AccountSymbol.symbol_id == symbol_id,
+            )
+        )
+
+        return result.scalar_one_or_none()
 
     async def get_candles(
         self,
+        account_id: UUID,
         symbol_id: UUID,
         timeframe: str,
         start: datetime | None = None,
@@ -1299,7 +1455,7 @@ class HistoricalDataService:
         limit: int | None = None,
     ) -> list[HistoricalCandle]:
         """
-        Retrieve persisted historical candles.
+        Retrieve persisted historical candles for one account's source.
         """
 
         timeframe = self._normalize_timeframe(
@@ -1307,6 +1463,15 @@ class HistoricalDataService:
         )
 
         async with self.session_factory() as session:
+            account_symbol_id = await self._get_account_symbol_id(
+                session=session,
+                account_id=account_id,
+                symbol_id=symbol_id,
+            )
+
+            if account_symbol_id is None:
+                return []
+
             repository = HistoricalCandleRepository(
                 session,
             )
@@ -1317,16 +1482,18 @@ class HistoricalDataService:
                 start=start,
                 end=end,
                 limit=limit,
+                account_symbol_id=account_symbol_id,
             )
 
     async def get_latest_candles(
         self,
+        account_id: UUID,
         symbol_id: UUID,
         timeframe: str,
         limit: int = 200,
     ) -> list[HistoricalCandle]:
         """
-        Retrieve the latest persisted historical candles.
+        Retrieve the latest persisted candles for one account's source.
         """
 
         timeframe = self._normalize_timeframe(
@@ -1334,6 +1501,15 @@ class HistoricalDataService:
         )
 
         async with self.session_factory() as session:
+            account_symbol_id = await self._get_account_symbol_id(
+                session=session,
+                account_id=account_id,
+                symbol_id=symbol_id,
+            )
+
+            if account_symbol_id is None:
+                return []
+
             repository = HistoricalCandleRepository(
                 session,
             )
@@ -1342,6 +1518,7 @@ class HistoricalDataService:
                 symbol_id=symbol_id,
                 timeframe=timeframe,
                 limit=limit,
+                account_symbol_id=account_symbol_id,
             )
 
     async def get_symbol(
@@ -1377,10 +1554,11 @@ class HistoricalDataService:
     def _normalize_candles(
         candles: list[dict],
         symbol_id: UUID,
+        account_symbol_id: UUID,
         timeframe: str,
     ) -> list[dict]:
         """
-        Convert MT5 Bridge candle payloads into the canonical
+        Convert MT5 Bridge candle payloads into the source-aware
         historical_candles representation.
         """
 
@@ -1431,6 +1609,7 @@ class HistoricalDataService:
             normalized.append(
                 {
                     "symbol_id": symbol_id,
+                    "account_symbol_id": account_symbol_id,
                     "timeframe": timeframe,
                     "timestamp": timestamp,
                     "open": open_price,
@@ -1587,5 +1766,3 @@ class HistoricalBackfillError(RuntimeError):
     ):
         super().__init__(message)
         self.results = results or []
-
-        

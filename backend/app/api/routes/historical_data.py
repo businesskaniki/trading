@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies import get_owned_account
 from app.database.session import SessionLocal, get_db
 from app.schemas.historical_data import (
     HistoricalCandleListResponse,
@@ -46,6 +47,7 @@ def get_historical_data_service() -> HistoricalDataService:
 async def sync_historical_data(
     account_id: UUID,
     request: HistoricalDataSyncRequest,
+    _account=Depends(get_owned_account),
     service: HistoricalDataService = Depends(get_historical_data_service),
 ):
     """
@@ -53,6 +55,7 @@ async def sync_historical_data(
     belonging to the specified trading account.
 
     Only AccountSymbol.enabled=True symbols are synchronized.
+    The account must belong to the authenticated user.
     """
 
     try:
@@ -83,6 +86,7 @@ async def sync_historical_data(
 )
 async def get_latest_historical_candles(
     symbol_id: UUID,
+    account_id: UUID = Query(...),
     timeframe: str = Query(
         default="M15",
         min_length=1,
@@ -93,16 +97,20 @@ async def get_latest_historical_candles(
         ge=1,
         le=10000,
     ),
+    _account=Depends(get_owned_account),
     service: HistoricalDataService = Depends(get_historical_data_service),
 ):
     """
-    Retrieve the latest persisted historical candles for a symbol.
+    Retrieve the latest persisted historical candles for a symbol
+    belonging to the specified trading account.
 
+    The account must belong to the authenticated user.
     Results are returned in ascending timestamp order.
     """
 
     try:
         candles = await service.get_latest_candles(
+            account_id=account_id,
             symbol_id=symbol_id,
             timeframe=timeframe,
             limit=limit,
@@ -134,6 +142,7 @@ async def get_latest_historical_candles(
 )
 async def get_historical_candles(
     symbol_id: UUID,
+    account_id: UUID = Query(...),
     timeframe: str = Query(
         default="M15",
         min_length=1,
@@ -150,13 +159,16 @@ async def get_historical_candles(
         ge=1,
         le=10000,
     ),
+    _account=Depends(get_owned_account),
     service: HistoricalDataService = Depends(get_historical_data_service),
 ):
     """
-    Retrieve persisted historical candles for a symbol.
+    Retrieve persisted historical candles for a symbol
+    belonging to the specified trading account.
 
     Optional start/end parameters restrict the timestamp range.
 
+    The account must belong to the authenticated user.
     Results are returned in ascending timestamp order.
     """
 
@@ -168,6 +180,7 @@ async def get_historical_candles(
 
     try:
         candles = await service.get_candles(
+            account_id=account_id,
             symbol_id=symbol_id,
             timeframe=timeframe,
             start=start,

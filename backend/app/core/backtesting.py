@@ -481,6 +481,54 @@ async def resolve_account_leverage(
     return leverage
 
 
+async def resolve_account_identity(
+    config: BacktestConfig,
+) -> tuple[str, str]:
+    """
+    Resolve the broker platform and server from the owned trading account.
+
+    broker:
+        MT5, BINANCE, FIX, etc.
+
+    server:
+        Actual broker server name, for example JustMarkets-Demo3.
+    """
+
+    account_id = config.account_id
+    user_id = config.user_id
+
+    if account_id is None or user_id is None:
+        raise ValueError(
+            "Account ID and authenticated user ID are required "
+            "for broker identity resolution.",
+        )
+
+    async with SessionLocal() as db:
+        repository = TradingAccountRepository(db)
+
+        account = await repository.get_by_id_and_user(
+            account_id=account_id,
+            user_id=user_id,
+        )
+
+    if account is None:
+        raise ValueError(
+            f"Trading account '{account_id}' was not found.",
+        )
+
+    broker = str(getattr(account.broker, "value", account.broker)).strip().upper()
+
+    server = str(account.server or "").strip()
+
+    if not broker or not server:
+        raise ValueError(
+            f"Trading account '{account_id}' has incomplete "
+            "broker identity information.",
+        )
+
+    return broker, server
+
+
 # ======================================================================
 # STRATEGY CONFIGURATION
 # ======================================================================
@@ -738,7 +786,10 @@ async def create_selected_symbols(
             specifications.append(
                 BacktestSymbolSpecification(
                     symbol=symbol,
+                    account_symbol_id=account_symbol.id,
                     broker_symbol=broker_symbol,
+                    broker_path=account_symbol.path,
+                    asset_class=symbol_model.asset_class,
                     digits=account_symbol.digits,
                     point=account_symbol.point,
                     tick_size=account_symbol.tick_size,
@@ -824,9 +875,7 @@ async def resolve_ftmo_configuration(
         )
 
         if account is None:
-            raise ValueError(
-                "Trading account was not found for FTMO backtesting."
-            )
+            raise ValueError("Trading account was not found for FTMO backtesting.")
 
         profile_repository = RiskProfileRepository(db)
 
@@ -837,14 +886,10 @@ async def resolve_ftmo_configuration(
         if profile is None or not profile.ftmo_protection_enabled:
             return None
 
-        broker = str(
-            getattr(account.broker, "value", account.broker)
-        ).upper()
+        broker = str(getattr(account.broker, "value", account.broker)).upper()
 
         if broker != "MT5":
-            raise ValueError(
-                "FTMO backtesting requires an MT5 trading account."
-            )
+            raise ValueError("FTMO backtesting requires an MT5 trading account.")
 
         challenge_repository = FTMOChallengeRepository(db)
 
@@ -862,7 +907,6 @@ async def resolve_ftmo_configuration(
             initial_capital=state.initial_capital,
             phase=state.phase,
         )
-
 
 
 # ======================================================================
@@ -897,6 +941,7 @@ def create_backtest_composition() -> BacktestComposition:
         risk_config_factory=create_risk_config,
         selected_symbols_factory=create_selected_symbols,
         account_leverage_factory=resolve_account_leverage,
+        account_identity_factory=resolve_account_identity,
         ftmo_configuration_factory=resolve_ftmo_configuration,
     )
 
@@ -947,7 +992,7 @@ backtest_service = create_backtest_service()
 
 def get_backtest_service() -> BacktestService:
     """
-    Return the application-level BacktestService.
+    Return the application-level backtest service.
     """
 
     return backtest_service
