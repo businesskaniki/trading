@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -13,7 +12,6 @@ from app.broker.mt5_lock import mt5_synchronized
 from app.schemas.market_data import MarketTick
 from app.services.connection_service import connection_service
 from app.services.market_data_service import market_data_service
-
 
 router = APIRouter(
     prefix="/market-data",
@@ -37,6 +35,7 @@ MT5_CONNECTION_ERROR_CODES = {
 # =============================================================
 # ERROR HELPERS
 # =============================================================
+
 
 def _last_mt5_error() -> Any:
     """Read the latest MT5 error defensively."""
@@ -146,6 +145,7 @@ def _raise_if_connection_failed(
 # SYNCHRONIZED MT5 OPERATIONS
 # =============================================================
 
+
 @mt5_synchronized
 def _retrieve_tick(
     symbol: str,
@@ -164,9 +164,8 @@ def _retrieve_tick(
     error = _last_mt5_error()
 
     terminal = mt5.terminal_info()
-    terminal_connected = (
-        terminal is not None
-        and bool(getattr(terminal, "connected", False))
+    terminal_connected = terminal is not None and bool(
+        getattr(terminal, "connected", False)
     )
 
     info = mt5.symbol_info(symbol)
@@ -195,9 +194,7 @@ def _prepare_symbol_subscription(
     terminal = mt5.terminal_info()
     error = _last_mt5_error()
 
-    if terminal is None or not bool(
-        getattr(terminal, "connected", False)
-    ):
+    if terminal is None or not bool(getattr(terminal, "connected", False)):
         return "connection", error
 
     account = mt5.account_info()
@@ -236,13 +233,59 @@ def _retrieve_candles(
     count: int | None,
     start: datetime | None,
     end: datetime | None,
+    expected_login: int | None = None,
+    expected_server: str | None = None,
 ) -> tuple[Any, Any, bool, bool]:
     """
     Retrieve candles and snapshot connection diagnostics under one lock.
 
+    When an expected account identity is supplied, verify the actual
+    MT5 account before retrieving any candles.
+
     Returns:
         rates, last_error, terminal_connected, symbol_exists
     """
+
+    if expected_login is not None:
+        account = mt5.account_info()
+
+        if account is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "MT5 account identity could not be verified. "
+                    "Historical candle retrieval was blocked."
+                ),
+            )
+
+        actual_login = getattr(account, "login", None)
+        actual_server = getattr(account, "server", None)
+
+        if actual_login is None or not actual_server:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "MT5 returned incomplete account identity. "
+                    "Historical candle retrieval was blocked."
+                ),
+            )
+
+        login_matches = str(actual_login).strip() == str(expected_login).strip()
+
+        server_matches = (
+            str(actual_server).strip().casefold()
+            == str(expected_server).strip().casefold()
+        )
+
+        if not login_matches or not server_matches:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "MT5 account mismatch. Historical candle "
+                    "retrieval was blocked because the active "
+                    "terminal does not match the requested account."
+                ),
+            )
 
     rates = broker.get_candles(
         symbol=symbol,
@@ -255,9 +298,8 @@ def _retrieve_candles(
     error = _last_mt5_error()
 
     terminal = mt5.terminal_info()
-    terminal_connected = (
-        terminal is not None
-        and bool(getattr(terminal, "connected", False))
+    terminal_connected = terminal is not None and bool(
+        getattr(terminal, "connected", False)
     )
 
     info = mt5.symbol_info(symbol)
@@ -269,6 +311,7 @@ def _retrieve_candles(
 # =============================================================
 # LATEST TICK
 # =============================================================
+
 
 @router.get(
     "/tick/{symbol}",
@@ -291,9 +334,7 @@ def get_tick(symbol: str):
     )
 
     try:
-        tick, error, terminal_connected, symbol_exists = (
-            _retrieve_tick(symbol)
-        )
+        tick, error, terminal_connected, symbol_exists = _retrieve_tick(symbol)
 
     except MT5ConnectionError:
         raise
@@ -355,6 +396,7 @@ def get_tick(symbol: str):
 # =============================================================
 # SUBSCRIPTIONS
 # =============================================================
+
 
 @router.post("/subscribe/{symbol}")
 def subscribe_symbol(symbol: str):
@@ -455,14 +497,10 @@ def get_subscriptions():
         "subscriptions": market_data_service.subscriptions(),
         "last_publish_error": market_data_service.last_publish_error,
         "last_publish_error_at": (
-            last_error_at.isoformat()
-            if last_error_at is not None
-            else None
+            last_error_at.isoformat() if last_error_at is not None else None
         ),
         "last_publish_success_at": (
-            last_success_at.isoformat()
-            if last_success_at is not None
-            else None
+            last_success_at.isoformat() if last_success_at is not None else None
         ),
     }
 
@@ -501,6 +539,7 @@ def get_latest_tick(symbol: str):
 # HISTORICAL CANDLES
 # =============================================================
 
+
 @router.get("/candles/{symbol}")
 def get_candles(
     symbol: str,
@@ -525,11 +564,28 @@ def get_candles(
         default=None,
         description="Inclusive UTC end datetime.",
     ),
+    expected_login: int | None = Query(
+        default=None,
+        ge=1,
+        description="Expected MT5 account login for identity verification.",
+    ),
+    expected_server: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="Expected MT5 broker server for identity verification.",
+    ),
 ):
     """
     Retrieve historical OHLCV candles from MT5.
 
+    Optional expected_login and expected_server parameters bind a
+    historical request to a specific MT5 account. When supplied, the
+    actual account identity is checked under the shared MT5 lock
+    immediately before candle retrieval.
+
     Connection failures return HTTP 503.
+    Account mismatches return HTTP 409.
     Missing symbols return HTTP 404.
     A valid empty candle range returns HTTP 200 with an empty list.
     Other MT5 retrieval failures return HTTP 502.
@@ -547,10 +603,27 @@ def get_candles(
     timeframe_map = {
         name: getattr(mt5, f"TIMEFRAME_{name}")
         for name in (
-            "M1", "M2", "M3", "M4", "M5", "M6",
-            "M10", "M12", "M15", "M20", "M30",
-            "H1", "H2", "H3", "H4", "H6", "H8",
-            "H12", "D1", "W1", "MN1",
+            "M1",
+            "M2",
+            "M3",
+            "M4",
+            "M5",
+            "M6",
+            "M10",
+            "M12",
+            "M15",
+            "M20",
+            "M30",
+            "H1",
+            "H2",
+            "H3",
+            "H4",
+            "H6",
+            "H8",
+            "H12",
+            "D1",
+            "W1",
+            "MN1",
         )
         if hasattr(mt5, f"TIMEFRAME_{name}")
     }
@@ -582,21 +655,39 @@ def get_candles(
             detail="start must be earlier than or equal to end.",
         )
 
+    if (expected_login is None) != (expected_server is None):
+        raise HTTPException(
+            status_code=400,
+            detail=("expected_login and expected_server must " "be supplied together."),
+        )
+
+    if expected_server is not None:
+        expected_server = expected_server.strip()
+
+        if not expected_server:
+            raise HTTPException(
+                status_code=400,
+                detail="Expected MT5 server cannot be empty.",
+            )
+
     _require_connection(
         operation="retrieving historical candles",
         symbol=symbol,
     )
 
     try:
-        rates, error, terminal_connected, symbol_exists = (
-            _retrieve_candles(
-                symbol=symbol,
-                timeframe=mt5_timeframe,
-                count=count,
-                start=start,
-                end=end,
-            )
+        rates, error, terminal_connected, symbol_exists = _retrieve_candles(
+            symbol=symbol,
+            timeframe=mt5_timeframe,
+            count=count,
+            start=start,
+            end=end,
+            expected_login=expected_login,
+            expected_server=expected_server,
         )
+
+    except HTTPException:
+        raise
 
     except MT5ConnectionError:
         raise
@@ -631,8 +722,7 @@ def get_candles(
         raise HTTPException(
             status_code=502,
             detail=(
-                f"MT5 failed to retrieve candles for {symbol}. "
-                f"MT5 error: {error}"
+                f"MT5 failed to retrieve candles for {symbol}. " f"MT5 error: {error}"
             ),
         )
 

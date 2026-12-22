@@ -253,15 +253,21 @@ class BacktestPeriod:
 class BacktestSymbolSpecification:
     """
     Account/broker-specific trading specification for one backtest symbol.
+
     ``symbol`` is the canonical AQE symbol.
     ``broker_symbol`` is the broker/server representation used when
     historical data was acquired.
+    ``broker_path`` identifies the broker's instrument category/folder.
+    ``asset_class`` identifies the canonical AQE asset class.
+
     The remaining fields mirror the relevant AccountSymbol trading
     metadata needed by the simulation and risk engine.
+
     ``tick_value`` is intentionally derived because AccountSymbol does
     not currently persist an explicit tick-value field.
     When both tick_size and contract_size are available:
         tick_value = tick_size * contract_size
+
     This is a simulation convention and should not be interpreted as a
     broker-reported MT5 tick value.
     """
@@ -275,6 +281,9 @@ class BacktestSymbolSpecification:
     min_volume: Decimal | None = None
     max_volume: Decimal | None = None
     volume_step: Decimal | None = None
+    broker_path: str | None = None
+    asset_class: str | None = None
+    account_symbol_id: UUID | None = None
 
     def __post_init__(self) -> None:
         # ==============================================================
@@ -287,20 +296,32 @@ class BacktestSymbolSpecification:
             raise BacktestConfigurationError(
                 "Backtest symbol specification symbol must be a string.",
             )
+
         symbol = self.symbol.strip().upper()
+
         if not symbol:
             raise BacktestConfigurationError(
                 "Backtest symbol specification symbol cannot be empty.",
             )
+
+        if self.account_symbol_id is not None and not isinstance(
+            self.account_symbol_id, UUID
+        ):
+            raise BacktestConfigurationError(
+                f"Account symbol ID for '{symbol}' must be a UUID.",
+            )
+
         object.__setattr__(
             self,
             "symbol",
             symbol,
         )
+
         # ==============================================================
         # BROKER SYMBOL
         # ==============================================================
         broker_symbol = self.broker_symbol
+
         if broker_symbol is not None:
             if not isinstance(
                 broker_symbol,
@@ -309,14 +330,66 @@ class BacktestSymbolSpecification:
                 raise BacktestConfigurationError(
                     f"Broker symbol for '{symbol}' must be a string.",
                 )
+
             broker_symbol = broker_symbol.strip()
+
             if not broker_symbol:
                 broker_symbol = None
+
         object.__setattr__(
             self,
             "broker_symbol",
             broker_symbol,
         )
+
+        # ==============================================================
+        # BROKER PATH
+        # ==============================================================
+        broker_path = self.broker_path
+
+        if broker_path is not None:
+            if not isinstance(
+                broker_path,
+                str,
+            ):
+                raise BacktestConfigurationError(
+                    f"Broker path for '{symbol}' must be a string.",
+                )
+
+            broker_path = broker_path.strip() or None
+
+        object.__setattr__(
+            self,
+            "broker_path",
+            broker_path,
+        )
+
+        # ==============================================================
+        # ASSET CLASS
+        # ==============================================================
+        asset_class = getattr(
+            self.asset_class,
+            "value",
+            self.asset_class,
+        )
+
+        if asset_class is not None:
+            if not isinstance(
+                asset_class,
+                str,
+            ):
+                raise BacktestConfigurationError(
+                    f"Asset class for '{symbol}' must be a string.",
+                )
+
+            asset_class = asset_class.strip().upper() or None
+
+        object.__setattr__(
+            self,
+            "asset_class",
+            asset_class,
+        )
+
         # ==============================================================
         # DIGITS
         # ==============================================================
@@ -331,10 +404,12 @@ class BacktestSymbolSpecification:
                 raise BacktestConfigurationError(
                     f"Digits for '{symbol}' must be an integer.",
                 )
+
             if self.digits < 0:
                 raise BacktestConfigurationError(
                     f"Digits for '{symbol}' cannot be negative.",
                 )
+
         # ==============================================================
         # DECIMAL METADATA
         # ==============================================================
@@ -343,31 +418,37 @@ class BacktestSymbolSpecification:
             field_name="point",
             symbol=symbol,
         )
+
         normalized_tick_size = self._normalize_positive_decimal(
             self.tick_size,
             field_name="tick_size",
             symbol=symbol,
         )
+
         normalized_contract_size = self._normalize_positive_decimal(
             self.contract_size,
             field_name="contract_size",
             symbol=symbol,
         )
+
         normalized_min_volume = self._normalize_positive_decimal(
             self.min_volume,
             field_name="min_volume",
             symbol=symbol,
         )
+
         normalized_max_volume = self._normalize_positive_decimal(
             self.max_volume,
             field_name="max_volume",
             symbol=symbol,
         )
+
         normalized_volume_step = self._normalize_positive_decimal(
             self.volume_step,
             field_name="volume_step",
             symbol=symbol,
         )
+
         if (
             normalized_min_volume is not None
             and normalized_max_volume is not None
@@ -376,31 +457,37 @@ class BacktestSymbolSpecification:
             raise BacktestConfigurationError(
                 f"max_volume cannot be smaller than min_volume " f"for '{symbol}'.",
             )
+
         object.__setattr__(
             self,
             "point",
             normalized_point,
         )
+
         object.__setattr__(
             self,
             "tick_size",
             normalized_tick_size,
         )
+
         object.__setattr__(
             self,
             "contract_size",
             normalized_contract_size,
         )
+
         object.__setattr__(
             self,
             "min_volume",
             normalized_min_volume,
         )
+
         object.__setattr__(
             self,
             "max_volume",
             normalized_max_volume,
         )
+
         object.__setattr__(
             self,
             "volume_step",
@@ -416,22 +503,27 @@ class BacktestSymbolSpecification:
     ) -> Decimal | None:
         if value is None:
             return None
+
         try:
             normalized = Decimal(
                 str(value),
             )
+
         except Exception as exc:
             raise BacktestConfigurationError(
                 f"{field_name} for '{symbol}' must be a valid decimal.",
             ) from exc
+
         if not normalized.is_finite():
             raise BacktestConfigurationError(
                 f"{field_name} for '{symbol}' must be finite.",
             )
+
         if normalized <= Decimal("0"):
             raise BacktestConfigurationError(
                 f"{field_name} for '{symbol}' must be greater than zero.",
             )
+
         return normalized
 
     @property
@@ -441,8 +533,10 @@ class BacktestSymbolSpecification:
         """
         if self.tick_size is None:
             return None
+
         if self.contract_size is None:
             return None
+
         return self.tick_size * self.contract_size
 
 
@@ -502,6 +596,9 @@ class BacktestConfig:
     #     margin_rate = 1 / leverage
     #
     leverage: Decimal | None = None
+    # Broker identity resolved internally from TradingAccount.
+    broker: str | None = None
+    broker_server: str | None = None
     close_positions_at_end: bool = True
     # Internal authenticated-request context.
     #
@@ -576,6 +673,45 @@ class BacktestConfig:
                 "leverage",
                 leverage,
             )
+
+        # ==============================================================
+        # BROKER IDENTITY
+        # ==============================================================
+        broker = getattr(
+            self.broker,
+            "value",
+            self.broker,
+        )
+
+        if broker is not None:
+            if not isinstance(broker, str):
+                raise BacktestConfigurationError(
+                    "broker must be a string.",
+                )
+
+            broker = broker.strip().upper() or None
+
+        object.__setattr__(
+            self,
+            "broker",
+            broker,
+        )
+
+        broker_server = self.broker_server
+
+        if broker_server is not None:
+            if not isinstance(broker_server, str):
+                raise BacktestConfigurationError(
+                    "broker_server must be a string.",
+                )
+
+            broker_server = broker_server.strip() or None
+
+        object.__setattr__(
+            self,
+            "broker_server",
+            broker_server,
+        )
         # ==============================================================
         # SYMBOLS
         # ==============================================================
@@ -740,6 +876,12 @@ class BacktestConfig:
                         broker_symbol=specification.get(
                             "broker_symbol",
                         ),
+                        broker_path=specification.get(
+                            "broker_path",
+                        ),
+                        asset_class=specification.get(
+                            "asset_class",
+                        ),
                         digits=specification.get(
                             "digits",
                         ),
@@ -760,6 +902,9 @@ class BacktestConfig:
                         ),
                         volume_step=specification.get(
                             "volume_step",
+                        ),
+                        account_symbol_id=specification.get(
+                            "account_symbol_id",
                         ),
                     )
                 except (

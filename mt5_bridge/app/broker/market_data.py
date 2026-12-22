@@ -1,17 +1,17 @@
 from __future__ import annotations
 
+import logging
 import math
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import MetaTrader5 as mt5
 
+from app.broker.errors import MT5ConnectionError
 from app.broker.mt5_lock import mt5_synchronized
 from app.core.logging import logger
-from app.broker.errors import MT5ConnectionError
 
-import logging
-from pathlib import Path
 
 _diagnostic_logger = logging.getLogger("mt5_bridge.btc_history_diagnostic")
 
@@ -35,6 +35,18 @@ if not _diagnostic_logger.handlers:
     )
 
     _diagnostic_logger.addHandler(diagnostic_handler)
+
+
+class _NormalizedMT5Tick:
+    """Preserve the MT5 tick _asdict() interface after timestamp normalization."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = dict(data)
+
+    def _asdict(self) -> dict[str, Any]:
+        return dict(self._data)
 
 
 class MarketDataBroker:
@@ -186,10 +198,13 @@ class MarketDataBroker:
             info = mt5.symbol_info(symbol)
 
         except Exception:
-            MarketDataBroker._raise_if_connection_error(f"symbol lookup for {symbol}")
+            MarketDataBroker._raise_if_connection_error(
+                f"symbol lookup for {symbol}"
+            )
 
             logger.exception(
-                "MT5 symbol lookup raised an exception | " "symbol=%s | last_error=%s",
+                "MT5 symbol lookup raised an exception | "
+                "symbol=%s | last_error=%s",
                 symbol,
                 MarketDataBroker._last_error(),
             )
@@ -225,7 +240,8 @@ class MarketDataBroker:
 
             if not selected:
                 logger.error(
-                    "Failed to select MT5 symbol | " "symbol=%s | last_error=%s",
+                    "Failed to select MT5 symbol | "
+                    "symbol=%s | last_error=%s",
                     symbol,
                     MarketDataBroker._last_error(),
                 )
@@ -246,7 +262,7 @@ class MarketDataBroker:
         """
         Normalize a datetime to an explicit UTC-aware datetime.
 
-        MT5 historical range requests use UTC datetimes.
+        AQE stores and requests historical data in UTC.
         """
         if value is None:
             return None
@@ -277,6 +293,208 @@ class MarketDataBroker:
         except (OverflowError, OSError, ValueError):
             return None
 
+    @staticmethod
+    def _active_broker_server() -> str | None:
+        """Return the server identity maintained by ConnectionService."""
+        try:
+            from app.services.connection_service import connection_service
+
+            server = connection_service.server
+        except Exception:
+            logger.exception("Unable to resolve the active MT5 broker server.")
+            return None
+
+        return server.strip() if isinstance(server, str) and server.strip() else None
+
+    @staticmethod
+    def _is_justmarkets_server(broker_server: str | None) -> bool:
+        return (
+            isinstance(broker_server, str)
+            and "JUSTMARKETS" in broker_server.upper()
+        )
+
+    @staticmethod
+    def _justmarkets_server_offset(server_date) -> timedelta:
+        """
+        Resolve the historical JustMarkets server UTC offset.
+
+        Server offset = New York UTC offset + seven hours.
+        """
+        from zoneinfo import ZoneInfo
+
+        reference = datetime.combine(
+            server_date,
+            time(12, 0),
+            tzinfo=timezone.utc,
+        )
+
+        new_york_offset = reference.astimezone(
+            ZoneInfo("America/New_York"),
+        ).utcoffset()
+
+        if new_york_offset is None:
+            raise ValueError("Unable to resolve New York UTC offset.")
+
+        return timedelta(hours=7) + new_york_offset
+
+    @classmethod
+    def _utc_to_mt5_server_datetime(
+        cls,
+        value: datetime,
+        *,
+        broker_server: str | None,
+    ) -> datetime:
+        """
+        Convert an AQE UTC request boundary to the JustMarkets
+        broker-server wall-clock representation expected by MT5.
+
+        The returned datetime remains timezone-aware so its numeric
+        timestamp represents the shifted server-clock value.
+        """
+        value = cls._normalize_utc(value)
+
+        if value is None:
+            raise ValueError("Historical request datetime cannot be None.")
+
+        if not cls._is_justmarkets_server(broker_server):
+            return value
+
+        offset = cls._justmarkets_server_offset(value.date())
+
+        return value + offset
+
+    @classmethod
+    def _normalize_mt5_timestamp(
+        cls,
+        timestamp: Any,
+        *,
+        broker_server: str | None,
+    ) -> int:
+        """
+        Convert a JustMarkets broker-server wall-clock timestamp to UTC.
+
+        MT5 historical timestamps for this connection are interpreted
+        using the broker server clock. The server offset is removed
+        before timestamps enter AQE.
+        """
+        timestamp_value = int(timestamp)
+
+        if timestamp_value <= 0 or not cls._is_justmarkets_server(
+            broker_server,
+        ):
+            return timestamp_value
+
+        server_wall_time = datetime.fromtimestamp(
+            timestamp_value,
+            tz=timezone.utc,
+        ).replace(tzinfo=None)
+
+        offset = cls._justmarkets_server_offset(
+            server_wall_time.date(),
+        )
+
+        utc_value = (server_wall_time - offset).replace(
+            tzinfo=timezone.utc,
+        )
+
+        return int(utc_value.timestamp())
+
+    @classmethod
+    def _normalize_mt5_rates(
+        cls,
+        rates: Any,
+        *,
+        broker_server: str | None,
+    ) -> Any | None:
+        """
+        Convert JustMarkets historical candle timestamps from
+        broker-server time to UTC.
+
+        A copy is returned so the original MT5 result is not mutated.
+        """
+        if rates is None or not cls._is_justmarkets_server(broker_server):
+            return rates
+
+        try:
+            dtype_names = getattr(
+                getattr(rates, "dtype", None),
+                "names",
+                None,
+            )
+
+            if not dtype_names or "time" not in dtype_names:
+                logger.error(
+                    "Cannot normalize JustMarkets historical candles: "
+                    "missing time field | server=%s",
+                    broker_server,
+                )
+                return None
+
+            normalized_rates = rates.copy()
+
+            normalized_rates["time"] = [
+                cls._normalize_mt5_timestamp(
+                    timestamp,
+                    broker_server=broker_server,
+                )
+                for timestamp in rates["time"]
+            ]
+
+            return normalized_rates
+
+        except Exception:
+            logger.exception(
+                "Failed to normalize JustMarkets historical candles | "
+                "server=%s",
+                broker_server,
+            )
+            return None
+
+    @classmethod
+    def _normalize_mt5_tick(
+        cls,
+        tick: Any,
+        *,
+        broker_server: str | None,
+    ) -> Any | None:
+        """Normalize a live JustMarkets tick without changing its prices."""
+        if tick is None or not cls._is_justmarkets_server(broker_server):
+            return tick
+
+        try:
+            data = tick._asdict()
+
+            if not isinstance(data, dict) or "time" not in data:
+                raise ValueError("MT5 tick has no usable time field.")
+
+            raw_time = int(data["time"])
+
+            normalized_time = cls._normalize_mt5_timestamp(
+                raw_time,
+                broker_server=broker_server,
+            )
+
+            data["time"] = normalized_time
+
+            if "time_msc" in data:
+                raw_time_msc = int(data["time_msc"])
+
+                if raw_time_msc > 0 and raw_time > 0:
+                    data["time_msc"] = (
+                        raw_time_msc
+                        - (raw_time - normalized_time) * 1000
+                    )
+
+            return _NormalizedMT5Tick(data)
+
+        except Exception:
+            logger.exception(
+                "Failed to normalize JustMarkets live tick. "
+                "Rejecting the tick | server=%s",
+                broker_server,
+            )
+            return None
+
     # =========================================================
     # CANDLE VALIDATION
     # =========================================================
@@ -298,16 +516,7 @@ class MarketDataBroker:
 
             requested_start <= candle_timestamp < requested_end
 
-        Returns:
-            Filtered NumPy array:
-                All candles have valid timestamps within the interval.
-                The array may be empty if no candles qualify.
-
-            None:
-                The returned data cannot be safely validated.
-
-        This method prevents MT5 candles from outside the requested
-        historical interval from entering the AQE market-data pipeline.
+        This method receives normalized UTC candle timestamps.
         """
         try:
             dtype_names = getattr(
@@ -440,9 +649,15 @@ class MarketDataBroker:
         )
 
         description: dict[str, Any] = {
-            "timestamp": (int(timestamp) if timestamp is not None else None),
+            "timestamp": (
+                int(timestamp)
+                if timestamp is not None
+                else None
+            ),
             "timestamp_utc": (
-                timestamp_utc.isoformat() if timestamp_utc is not None else None
+                timestamp_utc.isoformat()
+                if timestamp_utc is not None
+                else None
             ),
         }
 
@@ -528,9 +743,13 @@ class MarketDataBroker:
         returned_span_seconds: float | None = None
 
         if first_datetime is not None and last_datetime is not None:
-            returned_span_seconds = (last_datetime - first_datetime).total_seconds()
+            returned_span_seconds = (
+                last_datetime - first_datetime
+            ).total_seconds()
 
-        requested_span_seconds = (requested_end - requested_start).total_seconds()
+        requested_span_seconds = (
+            requested_end - requested_start
+        ).total_seconds()
 
         logger.info(
             "MT5 historical range diagnostics | "
@@ -555,14 +774,16 @@ class MarketDataBroker:
         )
 
         logger.info(
-            "MT5 first historical candle | " "symbol=%s | timeframe=%s | candle=%s",
+            "MT5 first historical candle | "
+            "symbol=%s | timeframe=%s | candle=%s",
             symbol,
             timeframe,
             first_candle,
         )
 
         logger.info(
-            "MT5 last historical candle | " "symbol=%s | timeframe=%s | candle=%s",
+            "MT5 last historical candle | "
+            "symbol=%s | timeframe=%s | candle=%s",
             symbol,
             timeframe,
             last_candle,
@@ -621,10 +842,13 @@ class MarketDataBroker:
         remains held.
         """
         if tick is None:
-            MarketDataBroker._raise_if_connection_error(f"tick retrieval for {symbol}")
+            MarketDataBroker._raise_if_connection_error(
+                f"tick retrieval for {symbol}"
+            )
 
             logger.warning(
-                "MT5 returned no tick | symbol=%s | last_error=%s",
+                "MT5 returned no tick | "
+                "symbol=%s | last_error=%s",
                 symbol,
                 MarketDataBroker._last_error(),
             )
@@ -648,7 +872,8 @@ class MarketDataBroker:
 
         except (TypeError, ValueError, OverflowError):
             logger.error(
-                "Invalid MT5 tick values | " "symbol=%s | tick=%r | last_error=%s",
+                "Invalid MT5 tick values | "
+                "symbol=%s | tick=%r | last_error=%s",
                 symbol,
                 data,
                 MarketDataBroker._last_error(),
@@ -732,6 +957,8 @@ class MarketDataBroker:
             )
             return None
 
+        broker_server = MarketDataBroker._active_broker_server()
+
         if not MarketDataBroker._ensure_symbol_selected(symbol):
             return None
 
@@ -739,14 +966,22 @@ class MarketDataBroker:
             tick = mt5.symbol_info_tick(symbol)
 
         except Exception:
-            MarketDataBroker._raise_if_connection_error(f"tick retrieval for {symbol}")
+            MarketDataBroker._raise_if_connection_error(
+                f"tick retrieval for {symbol}"
+            )
 
             logger.exception(
-                "MT5 tick retrieval raised an exception | " "symbol=%s | last_error=%s",
+                "MT5 tick retrieval raised an exception | "
+                "symbol=%s | last_error=%s",
                 symbol,
                 MarketDataBroker._last_error(),
             )
             return None
+
+        tick = MarketDataBroker._normalize_mt5_tick(
+            tick,
+            broker_server=broker_server,
+        )
 
         if not MarketDataBroker._validate_tick(symbol, tick):
             return None
@@ -770,12 +1005,15 @@ class MarketDataBroker:
         Retrieve historical OHLCV candles from MT5.
 
         Range mode:
-            If start or end is supplied, use copy_rates_range().
-            Returned candles are validated against the requested range.
+            AQE supplies UTC boundaries.
+            JustMarkets boundaries are converted to broker-server time
+            before copy_rates_range().
+            Returned JustMarkets candle timestamps are converted back
+            to UTC before validation and return.
 
         Latest-N mode:
             If neither start nor end is supplied, use
-            copy_rates_from_pos().
+            copy_rates_from_pos() and normalize returned timestamps.
 
         Returns:
             Non-empty NumPy structured array for valid candles.
@@ -788,7 +1026,8 @@ class MarketDataBroker:
         """
         if not isinstance(symbol, str):
             logger.warning(
-                "Cannot retrieve candles: symbol must be a string | " "symbol=%r",
+                "Cannot retrieve candles: symbol must be a string | "
+                "symbol=%r",
                 symbol,
             )
             return None
@@ -820,6 +1059,8 @@ class MarketDataBroker:
             )
             return None
 
+        broker_server = MarketDataBroker._active_broker_server()
+
         # ---------------------------------------------------------
         # Ensure the symbol is available.
         # ---------------------------------------------------------
@@ -843,8 +1084,10 @@ class MarketDataBroker:
             MarketDataBroker._raise_if_connection_error(
                 f"symbol information retrieval for {symbol}"
             )
+
             logger.error(
-                "MT5 symbol information unavailable | " "symbol=%s | last_error=%s",
+                "MT5 symbol information unavailable | "
+                "symbol=%s | last_error=%s",
                 symbol,
                 MarketDataBroker._last_error(),
             )
@@ -859,7 +1102,8 @@ class MarketDataBroker:
 
         if start is not None and end is not None and start >= end:
             logger.warning(
-                "Invalid or empty candle range | " "symbol=%s | start=%s | end=%s",
+                "Invalid or empty candle range | "
+                "symbol=%s | start=%s | end=%s",
                 symbol,
                 start.isoformat(),
                 end.isoformat(),
@@ -892,7 +1136,8 @@ class MarketDataBroker:
 
             if requested_start >= requested_end:
                 logger.warning(
-                    "Invalid or empty candle range | " "symbol=%s | start=%s | end=%s",
+                    "Invalid or empty candle range | "
+                    "symbol=%s | start=%s | end=%s",
                     symbol,
                     requested_start.isoformat(),
                     requested_end.isoformat(),
@@ -900,7 +1145,11 @@ class MarketDataBroker:
                 return None
 
             if count is not None:
-                if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                if (
+                    not isinstance(count, int)
+                    or isinstance(count, bool)
+                    or count < 1
+                ):
                     logger.warning(
                         "Invalid candle count | symbol=%s | count=%r",
                         symbol,
@@ -908,21 +1157,50 @@ class MarketDataBroker:
                     )
                     return None
 
+            # Convert only the MT5 request boundaries.
+            # AQE's requested_start/requested_end remain UTC.
+            try:
+                mt5_start = MarketDataBroker._utc_to_mt5_server_datetime(
+                    requested_start,
+                    broker_server=broker_server,
+                )
+
+                mt5_end = MarketDataBroker._utc_to_mt5_server_datetime(
+                    requested_end,
+                    broker_server=broker_server,
+                )
+
+            except Exception:
+                logger.exception(
+                    "Failed to convert historical request boundaries | "
+                    "symbol=%s | server=%s | start=%s | end=%s",
+                    symbol,
+                    broker_server,
+                    requested_start.isoformat(),
+                    requested_end.isoformat(),
+                )
+                return None
+
             logger.info(
                 "Requesting MT5 historical candles | "
-                "symbol=%s | timeframe=%s | start=%s | end=%s",
+                "symbol=%s | timeframe=%s | "
+                "requested_start_utc=%s | requested_end_utc=%s | "
+                "mt5_start=%s | mt5_end=%s | server=%s",
                 symbol,
                 timeframe,
                 requested_start.isoformat(),
                 requested_end.isoformat(),
+                mt5_start.isoformat(),
+                mt5_end.isoformat(),
+                broker_server,
             )
 
             try:
                 rates = mt5.copy_rates_range(
                     symbol,
                     timeframe,
-                    requested_start,
-                    requested_end,
+                    mt5_start,
+                    mt5_end,
                 )
 
             except Exception:
@@ -932,18 +1210,300 @@ class MarketDataBroker:
 
                 logger.exception(
                     "MT5 copy_rates_range raised an exception | "
-                    "symbol=%s | timeframe=%s | start=%s | end=%s | "
-                    "last_error=%s",
+                    "symbol=%s | timeframe=%s | "
+                    "requested_start_utc=%s | requested_end_utc=%s | "
+                    "mt5_start=%s | mt5_end=%s | last_error=%s",
                     symbol,
                     timeframe,
                     requested_start.isoformat(),
                     requested_end.isoformat(),
+                    mt5_start.isoformat(),
+                    mt5_end.isoformat(),
                     MarketDataBroker._last_error(),
                 )
                 return None
 
             # Capture the error immediately after the original MT5 call.
             last_error = MarketDataBroker._last_error()
+
+            # -----------------------------------------------------
+            # TEMPORARY: compare MT5 historical retrieval methods
+            # for the known US100 daily break.
+            #
+            # The request is specified in AQE UTC.
+            # Every MT5 call uses converted server-clock boundaries.
+            # Diagnostic results are normalized before comparison.
+            # -----------------------------------------------------
+
+            diagnostic_start = datetime(
+                2026,
+                1,
+                6,
+                23,
+                30,
+                tzinfo=timezone.utc,
+            )
+
+            diagnostic_end = datetime(
+                2026,
+                1,
+                7,
+                1,
+                15,
+                tzinfo=timezone.utc,
+            )
+
+            if (
+                symbol == "US100.std"
+                and requested_start <= diagnostic_start
+                and requested_end >= diagnostic_end
+            ):
+                logger.warning(
+                    "US100 JAN 2026 DIAGNOSTIC ENTERED | "
+                    "symbol=%s | requested_start_utc=%s | "
+                    "requested_end_utc=%s | mt5_start=%s | mt5_end=%s",
+                    symbol,
+                    requested_start.isoformat(),
+                    requested_end.isoformat(),
+                    mt5_start.isoformat(),
+                    mt5_end.isoformat(),
+                )
+
+                try:
+                    alternative_rates = mt5.copy_rates_from(
+                        symbol,
+                        timeframe,
+                        mt5_end,
+                        100,
+                    )
+
+                    alternative_error = MarketDataBroker._last_error()
+
+                    if alternative_rates is None:
+                        logger.warning(
+                            "MT5 COPY_RATES_FROM DIAGNOSTIC | "
+                            "symbol=%s | result=None | error=%s",
+                            symbol,
+                            alternative_error,
+                        )
+
+                    else:
+                        alternative_rates = (
+                            MarketDataBroker._normalize_mt5_rates(
+                                alternative_rates,
+                                broker_server=broker_server,
+                            )
+                        )
+
+                        if alternative_rates is None:
+                            logger.warning(
+                                "MT5 COPY_RATES_FROM DIAGNOSTIC | "
+                                "symbol=%s | normalization failed",
+                                symbol,
+                            )
+                        else:
+                            alternative_times = sorted(
+                                int(value)
+                                for value in alternative_rates["time"]
+                                if diagnostic_start.timestamp()
+                                <= int(value)
+                                < diagnostic_end.timestamp()
+                            )
+
+                            logger.warning(
+                                "MT5 COPY_RATES_FROM DIAGNOSTIC | "
+                                "symbol=%s | returned_count=%s | "
+                                "in_range_count=%s | timestamps_utc=%s | "
+                                "error=%s",
+                                symbol,
+                                len(alternative_rates),
+                                len(alternative_times),
+                                [
+                                    datetime.fromtimestamp(
+                                        value,
+                                        tz=timezone.utc,
+                                    ).isoformat()
+                                    for value in alternative_times
+                                ],
+                                alternative_error,
+                            )
+
+                    # Test historical tick retrieval one M15 interval
+                    # at a time. Each UTC boundary is converted to
+                    # server time before calling MT5.
+                    bucket_start_utc = diagnostic_start
+
+                    while bucket_start_utc < diagnostic_end:
+                        bucket_end_utc = min(
+                            bucket_start_utc + timedelta(minutes=15),
+                            diagnostic_end,
+                        )
+
+                        mt5_bucket_start = (
+                            MarketDataBroker._utc_to_mt5_server_datetime(
+                                bucket_start_utc,
+                                broker_server=broker_server,
+                            )
+                        )
+
+                        mt5_bucket_end = (
+                            MarketDataBroker._utc_to_mt5_server_datetime(
+                                bucket_end_utc,
+                                broker_server=broker_server,
+                            )
+                        )
+
+                        try:
+                            ticks = mt5.copy_ticks_range(
+                                symbol,
+                                mt5_bucket_start,
+                                mt5_bucket_end,
+                                mt5.COPY_TICKS_ALL,
+                            )
+
+                            ticks_error = MarketDataBroker._last_error()
+
+                        except Exception:
+                            ticks_error = MarketDataBroker._last_error()
+
+                            logger.exception(
+                                "MT5 TICK WINDOW DIAGNOSTIC raised an exception | "
+                                "symbol=%s | start_utc=%s | end_utc=%s | "
+                                "mt5_start=%s | mt5_end=%s | error=%s",
+                                symbol,
+                                bucket_start_utc.isoformat(),
+                                bucket_end_utc.isoformat(),
+                                mt5_bucket_start.isoformat(),
+                                mt5_bucket_end.isoformat(),
+                                ticks_error,
+                            )
+
+                            bucket_start_utc = bucket_end_utc
+                            continue
+
+                        if ticks is None:
+                            logger.warning(
+                                "MT5 TICK WINDOW DIAGNOSTIC | "
+                                "symbol=%s | start_utc=%s | end_utc=%s | "
+                                "result=None | error=%s",
+                                symbol,
+                                bucket_start_utc.isoformat(),
+                                bucket_end_utc.isoformat(),
+                                ticks_error,
+                            )
+
+                        else:
+                            returned_count = len(ticks)
+
+                            start_ms = int(
+                                bucket_start_utc.timestamp() * 1000
+                            )
+
+                            end_ms = int(
+                                bucket_end_utc.timestamp() * 1000
+                            )
+
+                            tick_times = []
+
+                            names = (
+                                getattr(
+                                    getattr(ticks, "dtype", None),
+                                    "names",
+                                    None,
+                                )
+                                or ()
+                            )
+
+                            if "time_msc" in names or "time" in names:
+                                for tick in ticks:
+                                    try:
+                                        if "time_msc" in names:
+                                            timestamp_ms = int(
+                                                tick["time_msc"]
+                                            )
+                                        else:
+                                            timestamp_ms = (
+                                                int(tick["time"]) * 1000
+                                            )
+
+                                        raw_seconds = timestamp_ms // 1000
+
+                                        normalized_seconds = (
+                                            MarketDataBroker._normalize_mt5_timestamp(
+                                                raw_seconds,
+                                                broker_server=broker_server,
+                                            )
+                                        )
+
+                                        normalized_timestamp_ms = (
+                                            timestamp_ms
+                                            - (
+                                                raw_seconds
+                                                - normalized_seconds
+                                            ) * 1000
+                                        )
+
+                                    except (
+                                        KeyError,
+                                        TypeError,
+                                        ValueError,
+                                        OverflowError,
+                                    ):
+                                        continue
+
+                                    if (
+                                        start_ms
+                                        <= normalized_timestamp_ms
+                                        < end_ms
+                                    ):
+                                        tick_times.append(
+                                            normalized_timestamp_ms
+                                        )
+
+                            first_tick = (
+                                datetime.fromtimestamp(
+                                    min(tick_times) / 1000,
+                                    tz=timezone.utc,
+                                ).isoformat()
+                                if tick_times
+                                else None
+                            )
+
+                            last_tick = (
+                                datetime.fromtimestamp(
+                                    max(tick_times) / 1000,
+                                    tz=timezone.utc,
+                                ).isoformat()
+                                if tick_times
+                                else None
+                            )
+
+                            logger.warning(
+                                "MT5 TICK WINDOW DIAGNOSTIC | "
+                                "symbol=%s | start_utc=%s | end_utc=%s | "
+                                "returned_count=%s | in_window_count=%s | "
+                                "first_tick_utc=%s | last_tick_utc=%s | "
+                                "error=%s",
+                                symbol,
+                                bucket_start_utc.isoformat(),
+                                bucket_end_utc.isoformat(),
+                                returned_count,
+                                len(tick_times),
+                                first_tick,
+                                last_tick,
+                                ticks_error,
+                            )
+
+                        bucket_start_utc = bucket_end_utc
+
+                except Exception:
+                    logger.exception(
+                        "MT5 alternative historical retrieval diagnostic failed | "
+                        "symbol=%s | timeframe=%s",
+                        symbol,
+                        timeframe,
+                    )
+
             if rates is None:
                 MarketDataBroker._raise_if_connection_error(
                     f"historical candle retrieval for {symbol}",
@@ -951,11 +1511,102 @@ class MarketDataBroker:
                 )
 
             # -----------------------------------------------------
+            # RAW JUSTMARKETS TIMESTAMP DIAGNOSTIC
+            #
+            # MT5 returns server-clock timestamp values.
+            # Log both their raw representation and normalized UTC.
+            # -----------------------------------------------------
+
+            if (
+                rates is not None
+                and MarketDataBroker._is_justmarkets_server(broker_server)
+            ):
+                try:
+                    raw_times = rates["time"]
+
+                    if len(raw_times):
+                        raw_first = int(raw_times[0])
+                        raw_last = int(raw_times[-1])
+
+                        raw_first_server_time = datetime.fromtimestamp(
+                            raw_first,
+                            tz=timezone.utc,
+                        ).replace(tzinfo=None)
+
+                        raw_last_server_time = datetime.fromtimestamp(
+                            raw_last,
+                            tz=timezone.utc,
+                        ).replace(tzinfo=None)
+
+                        normalized_first = (
+                            MarketDataBroker._normalize_mt5_timestamp(
+                                raw_first,
+                                broker_server=broker_server,
+                            )
+                        )
+
+                        normalized_last = (
+                            MarketDataBroker._normalize_mt5_timestamp(
+                                raw_last,
+                                broker_server=broker_server,
+                            )
+                        )
+
+                        logger.info(
+                            "JUSTMARKETS RAW MT5 TIMESTAMP DIAGNOSTIC | "
+                            "symbol=%s | server=%s | "
+                            "requested_start_utc=%s | requested_end_utc=%s | "
+                            "mt5_start=%s | mt5_end=%s | "
+                            "raw_first_epoch=%s | raw_first_server_time=%s | "
+                            "normalized_first_utc=%s | "
+                            "raw_last_epoch=%s | raw_last_server_time=%s | "
+                            "normalized_last_utc=%s",
+                            symbol,
+                            broker_server,
+                            requested_start.isoformat(),
+                            requested_end.isoformat(),
+                            mt5_start.isoformat(),
+                            mt5_end.isoformat(),
+                            raw_first,
+                            raw_first_server_time.isoformat(),
+                            datetime.fromtimestamp(
+                                normalized_first,
+                                tz=timezone.utc,
+                            ).isoformat(),
+                            raw_last,
+                            raw_last_server_time.isoformat(),
+                            datetime.fromtimestamp(
+                                normalized_last,
+                                tz=timezone.utc,
+                            ).isoformat(),
+                        )
+
+                except Exception:
+                    logger.exception(
+                        "Unable to capture raw JustMarkets historical timestamps. "
+                        "symbol=%s server=%s",
+                        symbol,
+                        broker_server,
+                    )
+
+            # -----------------------------------------------------
+            # Normalize historical candles before coverage filtering.
+            # -----------------------------------------------------
+
+            if rates is not None:
+                rates = MarketDataBroker._normalize_mt5_rates(
+                    rates,
+                    broker_server=broker_server,
+                )
+
+                if rates is None:
+                    return None
+
+            # -----------------------------------------------------
             # BTC HISTORICAL DIAGNOSTIC (file-logged)
             #
             # Diagnostic-only. The alternative retrieval is never
-            # returned to AQE and the original `rates` variable is
-            # left unchanged.
+            # returned to AQE and never bypasses range validation.
             # -----------------------------------------------------
 
             if (
@@ -964,8 +1615,6 @@ class MarketDataBroker:
                 and timeframe == mt5.TIMEFRAME_M15
             ):
                 try:
-
-                    # Capture terminal metadata and its error immediately.
                     terminal_metadata = mt5.terminal_info()
                     terminal_metadata_error = MarketDataBroker._last_error()
 
@@ -981,7 +1630,6 @@ class MarketDataBroker:
                         terminal_metadata_error,
                     )
 
-                    # Capture BTCUSD symbol metadata and its error.
                     symbol_metadata = mt5.symbol_info(symbol)
                     symbol_metadata_error = MarketDataBroker._last_error()
 
@@ -997,6 +1645,7 @@ class MarketDataBroker:
                         symbol_details,
                         symbol_metadata_error,
                     )
+
                     range_count = len(rates) if rates is not None else None
 
                     first_range = (
@@ -1028,11 +1677,19 @@ class MarketDataBroker:
                     alternative_rates = mt5.copy_rates_from(
                         symbol,
                         timeframe,
-                        requested_end,
+                        mt5_end,
                         5000,
                     )
 
                     alternative_error = MarketDataBroker._last_error()
+
+                    if alternative_rates is not None:
+                        alternative_rates = (
+                            MarketDataBroker._normalize_mt5_rates(
+                                alternative_rates,
+                                broker_server=broker_server,
+                            )
+                        )
 
                     alternative_count = (
                         len(alternative_rates)
@@ -1048,6 +1705,7 @@ class MarketDataBroker:
                         first_alternative = MarketDataBroker._describe_candle(
                             alternative_rates[0]
                         )
+
                         last_alternative = MarketDataBroker._describe_candle(
                             alternative_rates[-1]
                         )
@@ -1065,8 +1723,14 @@ class MarketDataBroker:
                             alternative_timestamps = alternative_rates["time"]
 
                             alternative_mask = (
-                                (alternative_timestamps >= requested_start.timestamp())
-                                & (alternative_timestamps < requested_end.timestamp())
+                                (
+                                    alternative_timestamps
+                                    >= requested_start.timestamp()
+                                )
+                                & (
+                                    alternative_timestamps
+                                    < requested_end.timestamp()
+                                )
                                 & (alternative_timestamps > 0)
                             )
 
@@ -1108,7 +1772,6 @@ class MarketDataBroker:
             #
             # The alternative result is logged only. It is never
             # returned to AQE and never bypasses range validation.
-            # Remove this block after collecting the diagnostic logs.
             # -----------------------------------------------------
 
             if (
@@ -1121,7 +1784,7 @@ class MarketDataBroker:
                     alternative_rates = mt5.copy_rates_from(
                         symbol,
                         timeframe,
-                        requested_end,
+                        mt5_end,
                         diagnostic_count,
                     )
 
@@ -1143,58 +1806,81 @@ class MarketDataBroker:
                         )
 
                     else:
-                        alternative_count = len(alternative_rates)
-
-                        first_alternative = None
-                        last_alternative = None
-                        in_range_count = 0
-
-                        if alternative_count:
-                            first_alternative = MarketDataBroker._describe_candle(
-                                alternative_rates[0]
+                        alternative_rates = (
+                            MarketDataBroker._normalize_mt5_rates(
+                                alternative_rates,
+                                broker_server=broker_server,
                             )
-                            last_alternative = MarketDataBroker._describe_candle(
-                                alternative_rates[-1]
+                        )
+
+                        if alternative_rates is None:
+                            logger.warning(
+                                "MT5 alternative historical diagnostic "
+                                "normalization failed | symbol=%s",
+                                symbol,
                             )
+                        else:
+                            alternative_count = len(alternative_rates)
 
-                            dtype_names = getattr(
-                                getattr(alternative_rates, "dtype", None),
-                                "names",
-                                None,
-                            )
+                            first_alternative = None
+                            last_alternative = None
+                            in_range_count = 0
 
-                            if dtype_names and "time" in dtype_names:
-                                alternative_timestamps = alternative_rates["time"]
-
-                                start_epoch = requested_start.timestamp()
-                                end_epoch = requested_end.timestamp()
-
-                                alternative_mask = (
-                                    (alternative_timestamps >= start_epoch)
-                                    & (alternative_timestamps < end_epoch)
-                                    & (alternative_timestamps > 0)
+                            if alternative_count:
+                                first_alternative = (
+                                    MarketDataBroker._describe_candle(
+                                        alternative_rates[0]
+                                    )
                                 )
 
-                                in_range_count = int(alternative_mask.sum())
+                                last_alternative = (
+                                    MarketDataBroker._describe_candle(
+                                        alternative_rates[-1]
+                                    )
+                                )
 
-                        logger.warning(
-                            "MT5 alternative historical diagnostic | "
-                            "symbol=%s | timeframe=%s | "
-                            "requested_start=%s | requested_end=%s | "
-                            "requested_count=%s | returned_count=%s | "
-                            "in_range_count=%s | first=%s | last=%s | "
-                            "error=%s",
-                            symbol,
-                            timeframe,
-                            requested_start.isoformat(),
-                            requested_end.isoformat(),
-                            diagnostic_count,
-                            alternative_count,
-                            in_range_count,
-                            first_alternative,
-                            last_alternative,
-                            alternative_error,
-                        )
+                                dtype_names = getattr(
+                                    getattr(alternative_rates, "dtype", None),
+                                    "names",
+                                    None,
+                                )
+
+                                if dtype_names and "time" in dtype_names:
+                                    alternative_timestamps = (
+                                        alternative_rates["time"]
+                                    )
+
+                                    start_epoch = requested_start.timestamp()
+                                    end_epoch = requested_end.timestamp()
+
+                                    alternative_mask = (
+                                        (alternative_timestamps >= start_epoch)
+                                        & (alternative_timestamps < end_epoch)
+                                        & (alternative_timestamps > 0)
+                                    )
+
+                                    in_range_count = int(
+                                        alternative_mask.sum()
+                                    )
+
+                            logger.warning(
+                                "MT5 alternative historical diagnostic | "
+                                "symbol=%s | timeframe=%s | "
+                                "requested_start=%s | requested_end=%s | "
+                                "requested_count=%s | returned_count=%s | "
+                                "in_range_count=%s | first=%s | last=%s | "
+                                "error=%s",
+                                symbol,
+                                timeframe,
+                                requested_start.isoformat(),
+                                requested_end.isoformat(),
+                                diagnostic_count,
+                                alternative_count,
+                                in_range_count,
+                                first_alternative,
+                                last_alternative,
+                                alternative_error,
+                            )
 
                 except Exception:
                     logger.exception(
@@ -1209,6 +1895,7 @@ class MarketDataBroker:
 
             # -----------------------------------------------------
             # Continue with the original range-retrieval behavior.
+            # All JustMarkets rates are now normalized to UTC.
             # -----------------------------------------------------
 
             if rates is None:
@@ -1265,9 +1952,8 @@ class MarketDataBroker:
                 return rates
 
             # -----------------------------------------------------
-            # CRITICAL FIX:
-            # Validate actual timestamps before returning data or
-            # applying the optional count limit.
+            # Validate actual UTC timestamps before returning data
+            # or applying the optional count limit.
             # -----------------------------------------------------
 
             rates = MarketDataBroker._filter_rates_to_requested_range(
@@ -1357,7 +2043,11 @@ class MarketDataBroker:
         if count is None:
             count = 100
 
-        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+        if (
+            not isinstance(count, int)
+            or isinstance(count, bool)
+            or count < 1
+        ):
             logger.warning(
                 "Invalid candle count | symbol=%s | count=%r",
                 symbol,
@@ -1366,7 +2056,8 @@ class MarketDataBroker:
             return None
 
         logger.info(
-            "Requesting latest MT5 candles | " "symbol=%s | timeframe=%s | count=%s",
+            "Requesting latest MT5 candles | "
+            "symbol=%s | timeframe=%s | count=%s",
             symbol,
             timeframe,
             count,
@@ -1403,6 +2094,7 @@ class MarketDataBroker:
                 f"latest candle retrieval for {symbol}",
                 last_error,
             )
+
             if MarketDataBroker._is_connection_error(last_error):
                 logger.error(
                     "Latest candle retrieval failed due to an MT5 "
@@ -1454,11 +2146,21 @@ class MarketDataBroker:
             )
             return rates
 
+        # Latest-N retrieval also returns broker-server timestamps.
+        # Normalize them before exposing candles to AQE.
+        rates = MarketDataBroker._normalize_mt5_rates(
+            rates,
+            broker_server=broker_server,
+        )
+
+        if rates is None:
+            return None
+
         first_candle = MarketDataBroker._describe_candle(rates[0])
         last_candle = MarketDataBroker._describe_candle(rates[-1])
 
         logger.info(
-            "Latest MT5 candles retrieved | "
+            "Latest MT5 candles retrieved and normalized | "
             "symbol=%s | timeframe=%s | count=%s | "
             "first=%s | last=%s | last_error=%s",
             symbol,

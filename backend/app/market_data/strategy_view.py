@@ -1,13 +1,14 @@
-
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.database.models.account_symbol import AccountSymbol
 from app.database.models.symbol import Symbol
 from app.database.session import SessionLocal
 from app.events import EventBus, event_bus
@@ -27,7 +28,8 @@ class StrategyMarketDataView:
     Responsibilities:
 
         - cache the latest normalized live tick for each canonical symbol;
-        - retrieve persisted historical candles by canonical symbol;
+        - retrieve persisted historical candles for the active account's
+          AccountSymbol source;
         - convert database candles into AQE-native MarketCandle objects;
         - keep strategies independent of SQLAlchemy and broker APIs.
 
@@ -46,9 +48,11 @@ class StrategyMarketDataView:
     def __init__(
         self,
         *,
+        account_id: UUID,
         session_factory: async_sessionmaker[AsyncSession] = SessionLocal,
         bus: EventBus | None = None,
     ) -> None:
+        self.account_id = account_id
         self.session_factory = session_factory
         self._event_bus = bus if bus is not None else event_bus
 
@@ -72,7 +76,10 @@ class StrategyMarketDataView:
 
         self._started = True
 
-        logger.info("Strategy market-data view started.")
+        logger.info(
+            "Strategy market-data view started. account_id=%s",
+            self.account_id,
+        )
 
     async def stop(self) -> None:
         """Unsubscribe and clear cached ticks."""
@@ -87,7 +94,10 @@ class StrategyMarketDataView:
         self._latest_ticks.clear()
         self._started = False
 
-        logger.info("Strategy market-data view stopped.")
+        logger.info(
+            "Strategy market-data view stopped. account_id=%s",
+            self.account_id,
+        )
 
     async def _on_tick(self, event: MarketTickEvent) -> None:
         """Cache the latest tick for its canonical symbol."""
@@ -128,7 +138,7 @@ class StrategyMarketDataView:
         count: int = 200,
     ) -> list[MarketCandle]:
         """
-        Retrieve recent persisted candles in chronological order.
+        Retrieve recent persisted candles for this runtime's account.
 
         This method is used by strategies during indicator warm-up.
         Database access occurs only when requested, not for every tick.
@@ -148,7 +158,23 @@ class StrategyMarketDataView:
             if symbol_id is None:
                 logger.warning(
                     "No active canonical symbol found for strategy "
-                    "market-data request. symbol=%s",
+                    "market-data request. account_id=%s symbol=%s",
+                    self.account_id,
+                    normalized_symbol,
+                )
+                return []
+
+            account_symbol_id = await self._resolve_account_symbol_id(
+                session=session,
+                account_id=self.account_id,
+                symbol_id=symbol_id,
+            )
+
+            if account_symbol_id is None:
+                logger.warning(
+                    "No enabled account-symbol mapping found for strategy "
+                    "market-data request. account_id=%s symbol=%s",
+                    self.account_id,
                     normalized_symbol,
                 )
                 return []
@@ -159,6 +185,7 @@ class StrategyMarketDataView:
                 symbol_id=symbol_id,
                 timeframe=normalized_timeframe,
                 limit=count,
+                account_symbol_id=account_symbol_id,
             )
 
             return [
@@ -177,7 +204,7 @@ class StrategyMarketDataView:
         start: datetime,
         end: datetime,
     ) -> list[MarketCandle]:
-        """Retrieve persisted candles in the requested UTC time range."""
+        """Retrieve this account's persisted candles in the requested UTC range."""
         normalized_symbol = self._normalize_symbol(symbol)
         normalized_timeframe = self._normalize_timeframe(timeframe)
 
@@ -196,7 +223,23 @@ class StrategyMarketDataView:
             if symbol_id is None:
                 logger.warning(
                     "No active canonical symbol found for historical "
-                    "strategy data. symbol=%s",
+                    "strategy data. account_id=%s symbol=%s",
+                    self.account_id,
+                    normalized_symbol,
+                )
+                return []
+
+            account_symbol_id = await self._resolve_account_symbol_id(
+                session=session,
+                account_id=self.account_id,
+                symbol_id=symbol_id,
+            )
+
+            if account_symbol_id is None:
+                logger.warning(
+                    "No enabled account-symbol mapping found for historical "
+                    "strategy data. account_id=%s symbol=%s",
+                    self.account_id,
                     normalized_symbol,
                 )
                 return []
@@ -208,6 +251,7 @@ class StrategyMarketDataView:
                 timeframe=normalized_timeframe,
                 start=start_utc,
                 end=end_utc,
+                account_symbol_id=account_symbol_id,
             )
 
             return [
@@ -224,12 +268,30 @@ class StrategyMarketDataView:
         *,
         session: AsyncSession,
         symbol: str,
-    ):
+    ) -> UUID | None:
         """Resolve the canonical AQE symbol name to its database ID."""
         result = await session.execute(
             select(Symbol.id).where(
                 Symbol.name == symbol,
                 Symbol.active.is_(True),
+            )
+        )
+
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    async def _resolve_account_symbol_id(
+        *,
+        session: AsyncSession,
+        account_id: UUID,
+        symbol_id: UUID,
+    ) -> UUID | None:
+        """Resolve the enabled account-specific symbol mapping."""
+        result = await session.execute(
+            select(AccountSymbol.id).where(
+                AccountSymbol.account_id == account_id,
+                AccountSymbol.symbol_id == symbol_id,
+                AccountSymbol.enabled.is_(True),
             )
         )
 

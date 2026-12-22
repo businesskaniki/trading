@@ -23,6 +23,9 @@ from sqlalchemy.orm import joinedload
 from app.database.models.historical_candle import HistoricalCandle
 from app.database.models.symbol import Symbol
 from app.market_data.session_calendar import (
+    InstrumentSessionContext,
+    SessionAvailability,
+    assess_broker_session_interval,
     has_reference_session_calendar,
     is_extended_scheduled_market_closure,
     is_us_stocks_asset_class,
@@ -83,6 +86,10 @@ class HistoricalCoverage:
     requested_start: datetime
     requested_end: datetime
     asset_class: str | None = None
+    broker_path: str | None = None
+    broker: str | None = None
+    broker_server: str | None = None
+    broker_symbol: str | None = None
     internal_gaps: tuple[
         tuple[datetime, datetime],
         ...,
@@ -167,26 +174,28 @@ class HistoricalCoverage:
         if self.range_first_timestamp is None or self.range_last_timestamp is None:
             return False
 
-        # The first candle can start later than the requested boundary
-        # only when the missing interval matches a recognized closure.
         if self.range_first_timestamp > self.expected_first_candle:
-            if not (
-                self._beginning_weekend_closure_is_valid()
-                or self._beginning_new_years_day_closure_is_valid()
+            if not self._is_scheduled_closure(
+                self.expected_first_candle,
+                self.range_first_timestamp,
             ):
                 return False
 
-        # Terminal coverage remains strict except for the existing
-        # recognized weekend-closure exception.
         if self.range_last_timestamp >= self.expected_last_candle:
             terminal_coverage = True
         else:
-            terminal_coverage = self._terminal_weekend_closure_is_valid()
+            missing_start = self.range_last_timestamp + timedelta(
+                minutes=self._timeframe_minutes(),
+            )
+
+            terminal_coverage = self._is_scheduled_closure(
+                missing_start,
+                self.requested_end,
+            )
 
         if not terminal_coverage:
             return False
 
-        # This does not relax internal-gap validation.
         return not self.internal_gaps
 
     @property
@@ -236,6 +245,40 @@ class HistoricalCoverage:
             return 24 * 60
 
         return 15
+
+    def _is_scheduled_closure(
+        self,
+        start: datetime,
+        end: datetime,
+    ) -> bool:
+        """Return whether the broker confirms the entire interval is closed."""
+
+        if start >= end:
+            return False
+
+        availability = assess_broker_session_interval(
+            broker=self.broker,
+            server=self.broker_server,
+            start=start,
+            end=end,
+            instrument=InstrumentSessionContext(
+                symbol=self.symbol,
+                broker_symbol=self.broker_symbol,
+                broker_path=self.broker_path,
+                asset_class=self.asset_class,
+            ),
+        )
+
+        return availability == SessionAvailability.CLOSED
+
+    @property
+    def requested_range_is_scheduled_closure(self) -> bool:
+        """Check whether an entirely empty requested range is a known closure."""
+
+        return self._is_scheduled_closure(
+            self.expected_first_candle,
+            self.requested_end,
+        )
 
     def _beginning_weekend_closure_is_valid(self) -> bool:
         """
@@ -587,7 +630,7 @@ class HistoricalMarketDataLoader:
                     "range_candles=%d first=%s last=%s "
                     "range_first=%s range_last=%s "
                     "expected_first=%s expected_last=%s "
-                    "internal_gaps=%d",
+                    "broker_path=%s asset_class=%s internal_gaps=%d",
                     config.account_id,
                     item.symbol,
                     item.timeframe,
@@ -598,6 +641,8 @@ class HistoricalMarketDataLoader:
                     item.range_last_timestamp,
                     item.expected_first_candle,
                     item.expected_last_candle,
+                    item.broker_path,
+                    item.asset_class,
                     len(item.internal_gaps),
                 )
 
@@ -647,6 +692,23 @@ class HistoricalMarketDataLoader:
 
         start, end = config.historical_range
 
+        # Resolve the exact account-specific history source for each symbol.
+        account_symbol_ids: dict[str, UUID] = {}
+
+        for symbol in symbols:
+            specification = config.symbol_specification(symbol)
+
+            if specification is None or specification.account_symbol_id is None:
+                raise HistoricalMarketDataLoadError(
+                    "Missing account-specific historical data source for "
+                    f"symbol={symbol}. Backtests cannot use unclassified "
+                    "historical candles."
+                )
+
+            account_symbol_ids[symbol] = specification.account_symbol_id
+
+        account_source_ids = tuple(account_symbol_ids.values())
+
         requested_pairs = {
             (
                 symbol,
@@ -676,6 +738,11 @@ class HistoricalMarketDataLoader:
                     )
                 )
                 .where(
+                    HistoricalCandle.account_symbol_id.in_(
+                        account_source_ids,
+                    ),
+                )
+                .where(
                     HistoricalCandle.timestamp >= start,
                 )
                 .where(
@@ -695,16 +762,19 @@ class HistoricalMarketDataLoader:
             range_rows = result.scalars().unique().all()
 
             # Select the latest pre-start candles independently for each
-            # symbol/timeframe. They warm indicators but are not part of
-            # the requested backtest range or its coverage calculation.
+            # account source/symbol/timeframe. They warm indicators but are
+            # not part of the requested backtest range or its coverage
+            # calculation.
             warmup_ranked = (
                 select(
+                    HistoricalCandle.account_symbol_id.label("account_symbol_id"),
                     HistoricalCandle.symbol_id.label("symbol_id"),
                     HistoricalCandle.timeframe.label("timeframe"),
                     HistoricalCandle.timestamp.label("timestamp"),
                     func.row_number()
                     .over(
                         partition_by=(
+                            HistoricalCandle.account_symbol_id,
                             HistoricalCandle.symbol_id,
                             HistoricalCandle.timeframe,
                         ),
@@ -715,6 +785,11 @@ class HistoricalMarketDataLoader:
                 .join(HistoricalCandle.symbol)
                 .where(func.upper(Symbol.name).in_(symbols))
                 .where(HistoricalCandle.timeframe.in_(timeframes))
+                .where(
+                    HistoricalCandle.account_symbol_id.in_(
+                        account_source_ids,
+                    ),
+                )
                 .where(HistoricalCandle.timestamp < start)
                 .subquery()
             )
@@ -725,6 +800,8 @@ class HistoricalMarketDataLoader:
                 .join(
                     warmup_ranked,
                     and_(
+                        HistoricalCandle.account_symbol_id
+                        == warmup_ranked.c.account_symbol_id,
                         HistoricalCandle.symbol_id == warmup_ranked.c.symbol_id,
                         HistoricalCandle.timeframe == warmup_ranked.c.timeframe,
                         HistoricalCandle.timestamp == warmup_ranked.c.timestamp,
@@ -762,6 +839,25 @@ class HistoricalMarketDataLoader:
                     str(value or "").strip().upper()
                 )
 
+            # Account-specific metadata takes precedence over the
+            # canonical Symbol metadata when available.
+            symbol_broker_paths: dict[str, str] = {}
+            symbol_broker_symbols: dict[str, str] = {}
+
+            for symbol in symbols:
+                specification = config.symbol_specification(symbol)
+
+                if specification is None:
+                    continue
+
+                if specification.asset_class is not None:
+                    symbol_asset_classes[symbol] = specification.asset_class
+
+                if specification.broker_path is not None:
+                    symbol_broker_paths[symbol] = specification.broker_path
+                if specification.broker_symbol is not None:
+                    symbol_broker_symbols[symbol] = specification.broker_symbol
+
         candles: list[BacktestCandle] = []
 
         # --------------------------------------------------------------
@@ -777,8 +873,11 @@ class HistoricalMarketDataLoader:
                 "range_first": None,
                 "range_last": None,
                 "symbol_id": None,
+                "account_symbol_id": account_symbol_ids.get(pair[0]),
                 "timestamps": [],
                 "asset_class": symbol_asset_classes.get(pair[0]),
+                "broker_path": symbol_broker_paths.get(pair[0]),
+                "broker_symbol": symbol_broker_symbols.get(pair[0]),
             }
             for pair in requested_pairs
         }
@@ -871,7 +970,7 @@ class HistoricalMarketDataLoader:
         # Second query:
         #
         # Inspect the complete persisted history for each exact
-        # symbol_id/timeframe pair.
+        # account_symbol_id/timeframe pair.
         #
         # This provides diagnostic boundaries without loading all
         # historical candles into memory.
@@ -885,35 +984,35 @@ class HistoricalMarketDataLoader:
             ],
         ] = {}
 
-        pair_to_symbol_id: dict[
+        pair_to_account_symbol_id: dict[
             tuple[str, str],
             UUID,
         ] = {}
 
         for pair, state in coverage_state.items():
-            symbol_id = state["symbol_id"]
+            account_symbol_id = state["account_symbol_id"]
 
-            if symbol_id is None:
+            if account_symbol_id is None:
                 continue
 
-            pair_to_symbol_id[pair] = symbol_id
+            pair_to_account_symbol_id[pair] = account_symbol_id
 
-        if pair_to_symbol_id:
+        if pair_to_account_symbol_id:
             boundary_conditions = [
                 and_(
-                    HistoricalCandle.symbol_id == symbol_id,
+                    HistoricalCandle.account_symbol_id == account_symbol_id,
                     HistoricalCandle.timeframe == timeframe,
                 )
                 for (
                     _symbol,
                     timeframe,
-                ), symbol_id in pair_to_symbol_id.items()
+                ), account_symbol_id in pair_to_account_symbol_id.items()
             ]
 
             async with self._session_factory() as session:
                 boundary_statement = (
                     select(
-                        HistoricalCandle.symbol_id,
+                        HistoricalCandle.account_symbol_id,
                         HistoricalCandle.timeframe,
                         func.min(
                             HistoricalCandle.timestamp,
@@ -932,7 +1031,7 @@ class HistoricalMarketDataLoader:
                         )
                     )
                     .group_by(
-                        HistoricalCandle.symbol_id,
+                        HistoricalCandle.account_symbol_id,
                         HistoricalCandle.timeframe,
                     )
                 )
@@ -948,7 +1047,7 @@ class HistoricalMarketDataLoader:
 
                 boundary_lookup[
                     (
-                        row.symbol_id,
+                        row.account_symbol_id,
                         normalized_timeframe,
                     )
                 ] = (
@@ -980,18 +1079,18 @@ class HistoricalMarketDataLoader:
         ), state in sorted(
             coverage_state.items(),
         ):
-            symbol_id = state["symbol_id"]
+            account_symbol_id = state["account_symbol_id"]
 
             first_timestamp: datetime | None = None
             last_timestamp: datetime | None = None
 
-            if symbol_id is not None:
+            if account_symbol_id is not None:
                 (
                     first_timestamp,
                     last_timestamp,
                 ) = boundary_lookup.get(
                     (
-                        symbol_id,
+                        account_symbol_id,
                         timeframe,
                     ),
                     (
@@ -1013,6 +1112,10 @@ class HistoricalMarketDataLoader:
                 requested_end=end,
                 timeframe=timeframe,
                 asset_class=state["asset_class"],
+                broker_path=state["broker_path"],
+                broker_symbol=state["broker_symbol"],
+                broker=config.broker,
+                broker_server=config.broker_server,
             )
 
             coverage.append(
@@ -1027,7 +1130,11 @@ class HistoricalMarketDataLoader:
                     requested_start=start,
                     requested_end=end,
                     asset_class=state["asset_class"],
+                    broker_path=state["broker_path"],
                     internal_gaps=tuple(internal_gaps),
+                    broker=config.broker,
+                    broker_server=config.broker_server,
+                    broker_symbol=state["broker_symbol"],
                 )
             )
 
@@ -1048,7 +1155,6 @@ class HistoricalMarketDataLoader:
     # ==================================================================
     # INTERNAL GAP DETECTION
     # ==================================================================
-
     def _detect_internal_gaps(
         self,
         *,
@@ -1058,48 +1164,39 @@ class HistoricalMarketDataLoader:
         requested_end: datetime,
         timeframe: str,
         asset_class: str | None = None,
+        broker_path: str | None = None,
+        broker_symbol: str | None = None,
+        broker: str | None = None,
+        broker_server: str | None = None,
     ) -> list[tuple[datetime, datetime]]:
         """
-        Detect unexplained internal gaps in the requested range.
+        Detect internal historical-data gaps using the account's
+        broker-specific instrument session schedule.
 
-        A normal timeframe step is expected between adjacent candles.
+        Only a confirmed CLOSED interval is accepted as a
+        scheduled market closure.
 
-        Gaps up to ``self._max_internal_gap`` are tolerated by the
-        existing generic closure tolerance.
-
-        Longer gaps are tolerated only when they match a conservative
-        extended-weekend pattern:
-
-            Friday closure
-                ->
-            Saturday/Sunday
-                ->
-            early Monday reopen
-
-        This covers extended holiday-weekend closures such as the
-        Good Friday + weekend gap seen in broker historical data, while
-        keeping ordinary weekday gaps strict.
-
-        Beginning and terminal coverage are handled separately by
-        HistoricalCoverage.
+        OPEN and UNKNOWN intervals remain unexplained gaps.
         """
 
         if len(timestamps) < 2:
             return []
 
         timeframe_delta = timedelta(
-            minutes=self._timeframe_minutes(
-                timeframe,
-            ),
+            minutes=self._timeframe_minutes(timeframe),
         )
 
         if timeframe_delta <= timedelta(0):
-            timeframe_delta = timedelta(
-                minutes=15,
-            )
+            timeframe_delta = timedelta(minutes=15)
+
+        instrument = InstrumentSessionContext(
+            symbol=symbol,
+            broker_symbol=broker_symbol,
+            broker_path=broker_path,
+            asset_class=asset_class,
+        )
 
         gaps: list[tuple[datetime, datetime]] = []
-
         previous = timestamps[0]
 
         for current in timestamps[1:]:
@@ -1112,8 +1209,6 @@ class HistoricalMarketDataLoader:
             gap_start = previous
             gap_end = current
 
-            # The missing portion must overlap the requested simulation
-            # range to be relevant to this coverage calculation.
             missing_start = max(
                 gap_start + timeframe_delta,
                 requested_start,
@@ -1128,90 +1223,30 @@ class HistoricalMarketDataLoader:
                 previous = current
                 continue
 
-            if is_us_stocks_asset_class(asset_class):
-                if not us_equity_session_overlaps(
-                    missing_start,
-                    missing_end,
-                ):
-                    logger.info(
-                        "US-equity market-closure gap tolerated: "
-                        "symbol=%s timeframe=%s "
-                        "gap_start=%s gap_end=%s duration=%s",
-                        symbol,
-                        timeframe,
-                        gap_start,
-                        gap_end,
-                        gap,
-                    )
+            availability = assess_broker_session_interval(
+                broker=broker,
+                server=broker_server,
+                start=missing_start,
+                end=missing_end,
+                instrument=instrument,
+            )
 
-                    previous = current
-                    continue
-
-                gaps.append((gap_start, gap_end))
-
-                logger.warning(
-                    "Historical internal gap overlaps a US-equity "
-                    "trading session: "
-                    "symbol=%s timeframe=%s "
-                    "gap_start=%s gap_end=%s duration=%s",
-                    symbol,
-                    timeframe,
-                    gap_start,
-                    gap_end,
-                    gap,
-                )
-
-                previous = current
-                continue
-
-            # Preserve the original generic tolerance first.
-            if gap <= self._max_internal_gap:
-                previous = current
-                continue
-
-            # Use the reference trading calendar for supported
-            # asset classes. Other asset classes retain the existing
-            # conservative Friday/weekend recognition.
-            if has_reference_session_calendar(asset_class):
-                is_market_closure = is_extended_scheduled_market_closure(
-                    missing_start,
-                    missing_end,
-                    asset_class,
-                    min_closure=self._max_internal_gap,
-                    max_closure=self.DEFAULT_MAX_WEEKEND_CLOSURE_GAP,
-                    reopen_grace=self.DEFAULT_WEEKEND_REOPEN_GRACE,
-                )
-            else:
-                normalized_asset_class = (
-                    str(getattr(asset_class, "value", asset_class) or "")
-                    .strip()
-                    .upper()
-                )
-
-                if (
-                    not normalized_asset_class
-                    or "CRYPTO" in normalized_asset_class
-                    or "DIGITAL" in normalized_asset_class
-                ):
-                    is_market_closure = False
-                else:
-                    is_market_closure = self._is_extended_weekend_closure(
-                        missing_start=missing_start,
-                        missing_end=missing_end,
-                    )
-
-            if is_market_closure:
+            if availability == SessionAvailability.CLOSED:
                 logger.info(
-                    "Historical market-closure gap tolerated: "
-                    "symbol=%s timeframe=%s "
-                    "gap_start=%s gap_end=%s "
-                    "duration=%s max_weekend_allowed=%s",
+                    "Historical broker-scheduled closure tolerated: "
+                    "symbol=%s broker_symbol=%s timeframe=%s "
+                    "broker=%s server=%s "
+                    "gap_start=%s gap_end=%s duration=%s "
+                    "broker_path=%s",
                     symbol,
+                    broker_symbol,
                     timeframe,
+                    broker,
+                    broker_server,
                     gap_start,
                     gap_end,
                     gap,
-                    self.DEFAULT_MAX_WEEKEND_CLOSURE_GAP,
+                    broker_path,
                 )
 
                 previous = current
@@ -1224,18 +1259,40 @@ class HistoricalMarketDataLoader:
                 )
             )
 
-            logger.warning(
-                "Historical internal gap detected: "
-                "symbol=%s timeframe=%s "
-                "gap_start=%s gap_end=%s "
-                "duration=%s max_allowed=%s",
-                symbol,
-                timeframe,
-                gap_start,
-                gap_end,
-                gap,
-                self._max_internal_gap,
-            )
+            if availability == SessionAvailability.OPEN:
+                logger.warning(
+                    "Historical internal gap overlaps a scheduled "
+                    "broker trading session: "
+                    "symbol=%s broker_symbol=%s timeframe=%s "
+                    "gap_start=%s gap_end=%s duration=%s "
+                    "broker_path=%s",
+                    symbol,
+                    broker_symbol,
+                    timeframe,
+                    gap_start,
+                    gap_end,
+                    gap,
+                    broker_path,
+                )
+            else:
+                logger.warning(
+                    "Historical internal gap has unresolved broker "
+                    "session schedule: "
+                    "symbol=%s broker_symbol=%s timeframe=%s "
+                    "broker=%s server=%s "
+                    "gap_start=%s gap_end=%s duration=%s "
+                    "asset_class=%s broker_path=%s",
+                    symbol,
+                    broker_symbol,
+                    timeframe,
+                    broker,
+                    broker_server,
+                    gap_start,
+                    gap_end,
+                    gap,
+                    asset_class,
+                    broker_path,
+                )
 
             previous = current
 
@@ -1482,19 +1539,17 @@ class HistoricalMarketDataLoader:
             # ----------------------------------------------------------
 
             if not item.has_data:
-                if self._requested_range_is_weekend_or_monday_preopen(
-                    item.requested_start,
-                    item.requested_end,
-                    item.asset_class,
-                ):
+                if item.requested_range_is_scheduled_closure:
                     logger.info(
                         "Historical coverage contains no candles because "
                         "the requested interval is a known market-closure "
-                        "window | symbol=%s timeframe=%s start=%s end=%s",
+                        "window | symbol=%s timeframe=%s start=%s end=%s "
+                        "broker_path=%s",
                         item.symbol,
                         item.timeframe,
                         item.requested_start,
                         item.requested_end,
+                        item.broker_path,
                     )
 
                     continue

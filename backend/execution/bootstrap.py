@@ -307,6 +307,7 @@ class ExecutionRuntimeFactory:
         # --------------------------------------------------------------
 
         strategy_market_data = StrategyMarketDataView(
+            account_id=runtime_account.account_id,
             session_factory=self.session_factory,
             bus=event_bus,
         )

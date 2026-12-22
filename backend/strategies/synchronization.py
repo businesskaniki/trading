@@ -189,6 +189,18 @@ class StrategySynchronizationService:
             )
 
             if existing is not None:
+                if existing.strategy_version != definition.version:
+                    logger.info(
+                        "Updating account strategy version. "
+                        "account_id=%s strategy=%s old_version=%s new_version=%s",
+                        account_id,
+                        existing.strategy_name,
+                        existing.strategy_version,
+                        definition.version,
+                    )
+
+                    existing.strategy_version = definition.version
+
                 provisioned.append(
                     existing,
                 )

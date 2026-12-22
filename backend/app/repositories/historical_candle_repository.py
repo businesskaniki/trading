@@ -24,21 +24,21 @@ class HistoricalCandleRepository:
         """
         Insert historical candles while ignoring duplicates.
 
-        A candle is uniquely identified by:
+        Source-specific candles are uniquely identified by:
+
+            account_symbol_id + timeframe + timestamp
+
+        Legacy candles without a source retain their separate uniqueness
+        rule based on:
 
             symbol_id + timeframe + timestamp
-
-        Returns the number of rows inserted.
         """
 
         if not candles:
             return 0
 
         statement = insert(HistoricalCandle).values(candles)
-
-        statement = statement.on_conflict_do_nothing(
-            constraint="uq_historical_candle_symbol_timeframe_timestamp",
-        )
+        statement = statement.on_conflict_do_nothing()
 
         result = await self.session.execute(statement)
 
@@ -49,18 +49,22 @@ class HistoricalCandleRepository:
         symbol_id: UUID,
         timeframe: str,
         timestamp: datetime,
+        account_symbol_id: UUID | None = None,
     ) -> HistoricalCandle | None:
-        """
-        Retrieve a single candle by its unique identity.
-        """
+        """Retrieve a single candle by timestamp and optional source."""
 
-        result = await self.session.execute(
-            select(HistoricalCandle).where(
-                HistoricalCandle.symbol_id == symbol_id,
-                HistoricalCandle.timeframe == timeframe,
-                HistoricalCandle.timestamp == timestamp,
-            )
+        statement = select(HistoricalCandle).where(
+            HistoricalCandle.symbol_id == symbol_id,
+            HistoricalCandle.timeframe == timeframe,
+            HistoricalCandle.timestamp == timestamp,
         )
+
+        if account_symbol_id is not None:
+            statement = statement.where(
+                HistoricalCandle.account_symbol_id == account_symbol_id,
+            )
+
+        result = await self.session.execute(statement)
 
         return result.scalar_one_or_none()
 
@@ -71,10 +75,9 @@ class HistoricalCandleRepository:
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int | None = None,
+        account_symbol_id: UUID | None = None,
     ) -> list[HistoricalCandle]:
-        """
-        Retrieve historical candles ordered chronologically.
-        """
+        """Retrieve historical candles, optionally restricted by source."""
 
         statement = (
             select(HistoricalCandle)
@@ -85,15 +88,16 @@ class HistoricalCandleRepository:
             .order_by(HistoricalCandle.timestamp.asc())
         )
 
-        if start is not None:
+        if account_symbol_id is not None:
             statement = statement.where(
-                HistoricalCandle.timestamp >= start
+                HistoricalCandle.account_symbol_id == account_symbol_id,
             )
 
+        if start is not None:
+            statement = statement.where(HistoricalCandle.timestamp >= start)
+
         if end is not None:
-            statement = statement.where(
-                HistoricalCandle.timestamp <= end
-            )
+            statement = statement.where(HistoricalCandle.timestamp <= end)
 
         if limit is not None:
             statement = statement.limit(limit)
@@ -107,25 +111,25 @@ class HistoricalCandleRepository:
         symbol_id: UUID,
         timeframe: str,
         limit: int = 200,
+        account_symbol_id: UUID | None = None,
     ) -> list[HistoricalCandle]:
-        """
-        Retrieve the most recent candles in chronological order.
-        """
+        """Retrieve the most recent candles, optionally restricted by source."""
 
-        statement = (
-            select(HistoricalCandle)
-            .where(
-                HistoricalCandle.symbol_id == symbol_id,
-                HistoricalCandle.timeframe == timeframe,
-            )
-            .order_by(HistoricalCandle.timestamp.desc())
-            .limit(limit)
+        statement = select(HistoricalCandle).where(
+            HistoricalCandle.symbol_id == symbol_id,
+            HistoricalCandle.timeframe == timeframe,
         )
+
+        if account_symbol_id is not None:
+            statement = statement.where(
+                HistoricalCandle.account_symbol_id == account_symbol_id,
+            )
+
+        statement = statement.order_by(HistoricalCandle.timestamp.desc()).limit(limit)
 
         result = await self.session.execute(statement)
 
         candles = list(result.scalars().all())
-
         candles.reverse()
 
         return candles
@@ -136,25 +140,25 @@ class HistoricalCandleRepository:
         timeframe: str,
         start: datetime | None = None,
         end: datetime | None = None,
+        account_symbol_id: UUID | None = None,
     ) -> int:
-        """
-        Delete historical candles within an optional time range.
-        """
+        """Delete historical candles within an optional source and time range."""
 
         statement = delete(HistoricalCandle).where(
             HistoricalCandle.symbol_id == symbol_id,
             HistoricalCandle.timeframe == timeframe,
         )
 
-        if start is not None:
+        if account_symbol_id is not None:
             statement = statement.where(
-                HistoricalCandle.timestamp >= start
+                HistoricalCandle.account_symbol_id == account_symbol_id,
             )
 
+        if start is not None:
+            statement = statement.where(HistoricalCandle.timestamp >= start)
+
         if end is not None:
-            statement = statement.where(
-                HistoricalCandle.timestamp <= end
-            )
+            statement = statement.where(HistoricalCandle.timestamp <= end)
 
         result = await self.session.execute(statement)
 

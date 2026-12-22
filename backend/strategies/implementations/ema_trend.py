@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 
 from app.market_data.models import MarketCandle
 
@@ -22,6 +23,111 @@ from ..core.registry import register_strategy
 from ..core.signal import TradingSignal
 
 
+class _ADX:
+    """Wilder ADX implementation."""
+
+    def __init__(self, period: int) -> None:
+        if period < 1:
+            raise ValueError("ADX period must be at least 1.")
+
+        self._period = period
+        self._prev_high: float | None = None
+        self._prev_low: float | None = None
+        self._prev_close: float | None = None
+
+        self._count = 0
+        self._tr = 0.0
+        self._plus_dm = 0.0
+        self._minus_dm = 0.0
+
+        self._dx_values: list[float] = []
+        self._adx: float | None = None
+
+    def update(
+        self,
+        high: float,
+        low: float,
+        close: float,
+    ) -> float | None:
+        """Update ADX using one completed OHLC candle."""
+
+        if not all(math.isfinite(value) for value in (high, low, close)):
+            raise ValueError("ADX input prices must be finite.")
+
+        if high < low:
+            raise ValueError("Candle high cannot be below candle low.")
+
+        if self._prev_close is None:
+            self._prev_high = high
+            self._prev_low = low
+            self._prev_close = close
+            return None
+
+        assert self._prev_high is not None
+        assert self._prev_low is not None
+
+        up_move = high - self._prev_high
+        down_move = self._prev_low - low
+
+        plus_dm = up_move if up_move > down_move and up_move > 0 else 0.0
+
+        minus_dm = down_move if down_move > up_move and down_move > 0 else 0.0
+
+        true_range = max(
+            high - low,
+            abs(high - self._prev_close),
+            abs(low - self._prev_close),
+        )
+
+        self._prev_high = high
+        self._prev_low = low
+        self._prev_close = close
+
+        self._count += 1
+        period = self._period
+
+        # Initial Wilder sums.
+        if self._count <= period:
+            self._tr += true_range
+            self._plus_dm += plus_dm
+            self._minus_dm += minus_dm
+
+            if self._count < period:
+                return None
+
+        # Subsequent Wilder smoothing.
+        else:
+            self._tr = self._tr - self._tr / period + true_range
+
+            self._plus_dm = self._plus_dm - self._plus_dm / period + plus_dm
+
+            self._minus_dm = self._minus_dm - self._minus_dm / period + minus_dm
+
+        if self._tr <= 0:
+            dx = 0.0
+        else:
+            plus_di = 100.0 * self._plus_dm / self._tr
+            minus_di = 100.0 * self._minus_dm / self._tr
+
+            di_total = plus_di + minus_di
+
+            dx = 100.0 * abs(plus_di - minus_di) / di_total if di_total > 0 else 0.0
+
+        if self._adx is None:
+            self._dx_values.append(dx)
+
+            if len(self._dx_values) < period:
+                return None
+
+            self._adx = sum(self._dx_values) / period
+            self._dx_values.clear()
+
+        else:
+            self._adx = (self._adx * (period - 1) + dx) / period
+
+        return self._adx
+
+
 @dataclass(slots=True)
 class _IndicatorState:
     """Indicator state for one symbol/timeframe pair."""
@@ -36,26 +142,34 @@ class _IndicatorState:
     previous_atr: float | None = None
     previous_close: float | None = None
 
+    adx: _ADX | None = None
+    latest_adx: float | None = None
+
+    slow_ema_history: list[float] = field(default_factory=list)
+
     initialized: bool = False
 
 
 @register_strategy("ema_trend")
 class EMATrendStrategy(BaseStrategy):
     """
-    EMA crossover trend-following strategy with ATR-based exits.
+    EMA crossover trend-following strategy with market-condition filters.
 
     LONG:
         previous EMA fast <= previous EMA slow
         current EMA fast > current EMA slow
         current close > current EMA slow
+        ADX >= minimum ADX
+        slow EMA slope is positive over the configured lookback
 
     SHORT:
         previous EMA fast >= previous EMA slow
         current EMA fast < current EMA slow
         current close < current EMA slow
+        ADX >= minimum ADX
+        slow EMA slope is negative over the configured lookback
 
-    Risk levels are calculated from the ATR of the previous
-    completed candle:
+    Risk levels use ATR from the preceding completed candle:
 
         LONG:
             stop_loss   = entry - previous_ATR * stop_loss_atr
@@ -71,17 +185,20 @@ class EMATrendStrategy(BaseStrategy):
 
     definition = StrategyDefinition(
         name="ema_trend",
-        version="1.1.0",
+        version="1.2.0",
         description=(
             "EMA crossover trend-following strategy with "
-            "ATR-based stop-loss and take-profit."
+            "Wilder ADX trend-strength filtering, directional "
+            "slow-EMA slope confirmation, and ATR-based exits."
         ),
         author="AQE",
         tags=(
             "trend",
             "ema",
+            "adx",
             "atr",
             "crossover",
+            "market-regime",
         ),
     )
 
@@ -91,6 +208,10 @@ class EMATrendStrategy(BaseStrategy):
     DEFAULT_STOP_LOSS_ATR = 1.5
     DEFAULT_TAKE_PROFIT_ATR = 3.0
     DEFAULT_CONFIDENCE = 0.70
+
+    DEFAULT_ADX_PERIOD = 14
+    DEFAULT_MIN_ADX = 20.0
+    DEFAULT_SLOPE_LOOKBACK = 5
 
     def __init__(
         self,
@@ -134,9 +255,29 @@ class EMATrendStrategy(BaseStrategy):
             self.DEFAULT_CONFIDENCE,
         )
 
+        self.adx_period = self._positive_int_parameter(
+            "adx_period",
+            self.DEFAULT_ADX_PERIOD,
+        )
+
+        self.min_adx = self._positive_float_parameter(
+            "min_adx",
+            self.DEFAULT_MIN_ADX,
+        )
+
+        self.slope_lookback = self._positive_int_parameter(
+            "slope_lookback",
+            self.DEFAULT_SLOPE_LOOKBACK,
+        )
+
         if self.fast_period >= self.slow_period:
             raise StrategyConfigurationError(
                 "fast_period must be smaller than slow_period."
+            )
+
+        if not math.isfinite(self.min_adx) or self.min_adx > 100:
+            raise StrategyConfigurationError(
+                "min_adx must be finite and no greater than 100."
             )
 
         self._states: dict[
@@ -195,9 +336,7 @@ class EMATrendStrategy(BaseStrategy):
         ):
             return None
 
-        timeframe = str(
-            candle.timeframe
-        ).strip().upper()
+        timeframe = str(candle.timeframe).strip().upper()
 
         if timeframe == "TICK":
             return None
@@ -254,10 +393,20 @@ class EMATrendStrategy(BaseStrategy):
         if previous_atr is None or previous_atr <= 0:
             return None
 
-        # During the first live candle after warm-up, the indicator
-        # state is already populated, so normal crossover detection
-        # can begin immediately.
+        # Do not generate signals until all indicators have enough
+        # historical data to produce valid readings.
         if not state.initialized:
+            indicators_ready = (
+                state.latest_adx is not None
+                and math.isfinite(state.latest_adx)
+                and len(state.slow_ema_history) > self.slope_lookback
+            )
+
+            if not indicators_ready:
+                return None
+
+            # Avoid generating an artificial crossover on the first
+            # candle after the indicator warm-up becomes complete.
             state.initialized = True
             return None
 
@@ -272,20 +421,53 @@ class EMATrendStrategy(BaseStrategy):
         if direction is None:
             return None
 
-        candle_timestamp = int(
-            candle.timestamp
-        )
+        # --------------------------------------------------------------
+        # ADX trend-strength filter
+        # --------------------------------------------------------------
+
+        current_adx = state.latest_adx
 
         if (
-            self._last_signal_candle.get(key)
-            == candle_timestamp
+            current_adx is None
+            or not math.isfinite(current_adx)
+            or current_adx < self.min_adx
         ):
+            return None
+
+        # --------------------------------------------------------------
+        # Directional slow EMA slope confirmation
+        # --------------------------------------------------------------
+
+        required_history = self.slope_lookback + 1
+
+        if len(state.slow_ema_history) < required_history:
+            return None
+
+        reference_slow_ema = state.slow_ema_history[-(self.slope_lookback + 1)]
+
+        # Average slow EMA movement per candle over the lookback.
+        slow_ema_slope = (state.ema_slow - reference_slow_ema) / self.slope_lookback
+
+        if not math.isfinite(slow_ema_slope):
+            return None
+
+        if direction is SignalDirection.LONG and slow_ema_slope <= 0:
+            return None
+
+        if direction is SignalDirection.SHORT and slow_ema_slope >= 0:
+            return None
+
+        candle_timestamp = int(candle.timestamp)
+
+        if self._last_signal_candle.get(key) == candle_timestamp:
             return None
 
         signal = self._build_signal(
             candle=candle,
             direction=direction,
             atr=previous_atr,
+            adx=current_adx,
+            slow_ema_slope=slow_ema_slope,
         )
 
         self._last_signal_candle[key] = candle_timestamp
@@ -321,11 +503,7 @@ class EMATrendStrategy(BaseStrategy):
             low = float(candle.low)
             close = float(candle.close)
 
-            if (
-                high <= 0
-                or low <= 0
-                or close <= 0
-            ):
+            if high <= 0 or low <= 0 or close <= 0:
                 continue
 
             if high < low:
@@ -342,6 +520,9 @@ class EMATrendStrategy(BaseStrategy):
             state.ema_fast is not None
             and state.ema_slow is not None
             and state.atr is not None
+            and state.latest_adx is not None
+            and math.isfinite(state.latest_adx)
+            and len(state.slow_ema_history) > self.slope_lookback
         ):
             state.initialized = True
 
@@ -360,7 +541,7 @@ class EMATrendStrategy(BaseStrategy):
         low: float,
         close: float,
     ) -> None:
-        """Update EMA and ATR values using one completed candle."""
+        """Update EMA, ATR, ADX, and slope history."""
 
         previous_close = state.previous_close
 
@@ -380,14 +561,9 @@ class EMATrendStrategy(BaseStrategy):
         if state.ema_fast is None:
             state.ema_fast = close
         else:
-            fast_alpha = 2.0 / (
-                self.fast_period + 1.0
-            )
+            fast_alpha = 2.0 / (self.fast_period + 1.0)
 
-            state.ema_fast = (
-                close * fast_alpha
-                + state.ema_fast * (1.0 - fast_alpha)
-            )
+            state.ema_fast = close * fast_alpha + state.ema_fast * (1.0 - fast_alpha)
 
         # --------------------------------------------------------------
         # Slow EMA
@@ -396,14 +572,9 @@ class EMATrendStrategy(BaseStrategy):
         if state.ema_slow is None:
             state.ema_slow = close
         else:
-            slow_alpha = 2.0 / (
-                self.slow_period + 1.0
-            )
+            slow_alpha = 2.0 / (self.slow_period + 1.0)
 
-            state.ema_slow = (
-                close * slow_alpha
-                + state.ema_slow * (1.0 - slow_alpha)
-            )
+            state.ema_slow = close * slow_alpha + state.ema_slow * (1.0 - slow_alpha)
 
         # --------------------------------------------------------------
         # ATR
@@ -414,10 +585,35 @@ class EMATrendStrategy(BaseStrategy):
         else:
             atr_alpha = 1.0 / self.atr_period
 
-            state.atr = (
-                state.atr * (1.0 - atr_alpha)
-                + true_range * atr_alpha
-            )
+            state.atr = state.atr * (1.0 - atr_alpha) + true_range * atr_alpha
+
+        # --------------------------------------------------------------
+        # ADX
+        # --------------------------------------------------------------
+
+        if state.adx is None:
+            state.adx = _ADX(self.adx_period)
+
+        adx_value = state.adx.update(
+            high,
+            low,
+            close,
+        )
+
+        if adx_value is not None and math.isfinite(adx_value):
+            state.latest_adx = adx_value
+
+        # --------------------------------------------------------------
+        # Slow EMA slope history
+        # --------------------------------------------------------------
+
+        if state.ema_slow is not None:
+            state.slow_ema_history.append(state.ema_slow)
+
+            max_history = self.slope_lookback + 1
+
+            if len(state.slow_ema_history) > max_history:
+                del state.slow_ema_history[:-max_history]
 
         state.previous_close = close
 
@@ -456,68 +652,51 @@ class EMATrendStrategy(BaseStrategy):
         candle: MarketCandle,
         direction: SignalDirection,
         atr: float,
+        adx: float,
+        slow_ema_slope: float,
     ) -> TradingSignal:
         """Create the normalized AQE trading signal."""
 
-        entry_price = float(
-            candle.close
-        )
+        entry_price = float(candle.close)
 
-        stop_distance = (
-            atr * self.stop_loss_atr
-        )
+        stop_distance = atr * self.stop_loss_atr
 
-        take_profit_distance = (
-            atr * self.take_profit_atr
-        )
+        take_profit_distance = atr * self.take_profit_atr
 
-        if (
-            stop_distance <= 0
-            or take_profit_distance <= 0
-        ):
+        if stop_distance <= 0 or take_profit_distance <= 0:
             raise StrategyConfigurationError(
                 "ATR-derived risk distances must be greater than zero."
             )
 
         if direction is SignalDirection.LONG:
-            stop_loss = (
-                entry_price - stop_distance
-            )
+            stop_loss = entry_price - stop_distance
 
-            take_profit = (
-                entry_price + take_profit_distance
-            )
+            take_profit = entry_price + take_profit_distance
 
             reason = (
                 f"Bullish EMA crossover on "
-                f"{candle.symbol} {candle.timeframe}."
+                f"{candle.symbol} {candle.timeframe}; "
+                f"ADX {adx:.2f} and positive slow EMA slope."
             )
 
         else:
-            stop_loss = (
-                entry_price + stop_distance
-            )
+            stop_loss = entry_price + stop_distance
 
-            take_profit = (
-                entry_price - take_profit_distance
-            )
+            take_profit = entry_price - take_profit_distance
 
             reason = (
                 f"Bearish EMA crossover on "
-                f"{candle.symbol} {candle.timeframe}."
+                f"{candle.symbol} {candle.timeframe}; "
+                f"ADX {adx:.2f} and negative slow EMA slope."
             )
 
-        reward_risk = (
-            take_profit_distance / stop_distance
-        )
+        reward_risk = take_profit_distance / stop_distance
 
         return TradingSignal(
             strategy_id=self.strategy_id,
             strategy_name=self.strategy_name,
             symbol=candle.symbol,
-            timeframe=Timeframe(
-                str(candle.timeframe).strip().upper()
-            ),
+            timeframe=Timeframe(str(candle.timeframe).strip().upper()),
             signal_type=SignalType.ENTRY,
             direction=direction,
             order_type=OrderType.MARKET,
@@ -536,6 +715,12 @@ class EMATrendStrategy(BaseStrategy):
                 "stop_loss_atr": self.stop_loss_atr,
                 "take_profit_atr": self.take_profit_atr,
                 "reward_risk": reward_risk,
+                "adx_period": self.adx_period,
+                "adx": adx,
+                "min_adx": self.min_adx,
+                "slope_lookback": self.slope_lookback,
+                "slow_ema_slope": slow_ema_slope,
+                "trend_direction_confirmed": True,
             },
         )
 
@@ -545,6 +730,8 @@ class EMATrendStrategy(BaseStrategy):
         return max(
             self.slow_period * 3,
             self.atr_period * 3,
+            self.adx_period * 4,
+            self.slow_period + self.slope_lookback + 1,
             100,
         )
 

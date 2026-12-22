@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -291,6 +292,8 @@ class MT5BridgeService:
         count: int | None = 200,
         start: datetime | None = None,
         end: datetime | None = None,
+        expected_login: int | None = None,
+        expected_server: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Retrieve historical candles from the MT5 bridge.
@@ -305,6 +308,8 @@ class MT5BridgeService:
             count=200
             start=2026-09-08T10:00:00Z
             end=2026-09-08T12:00:00Z
+            expected_login=12345678
+            expected_server=Broker-Demo
 
         Two retrieval modes are supported:
 
@@ -323,6 +328,10 @@ class MT5BridgeService:
 
         `start` and `end` take precedence over `count`.
 
+        When expected_login and expected_server are supplied, the bridge
+        verifies the actual MT5 account under its shared MT5 API lock
+        before retrieving candles.
+
         The broker-specific symbol name is preserved exactly.
         """
 
@@ -335,6 +344,24 @@ class MT5BridgeService:
 
         if count is not None and count <= 0:
             raise MT5BridgeError("Candle count must be greater than zero.")
+
+        if (expected_login is None) != (expected_server is None):
+            raise MT5BridgeError(
+                "Expected login and server must be supplied together."
+            )
+
+        if expected_login is not None:
+            if expected_login <= 0:
+                raise MT5BridgeError(
+                    "Expected MT5 login must be greater than zero."
+                )
+
+            expected_server = expected_server.strip()
+
+            if not expected_server:
+                raise MT5BridgeError(
+                    "Expected MT5 server cannot be empty."
+                )
 
         # --------------------------------------------------------------
         # Normalize timestamps to UTC.
@@ -366,6 +393,10 @@ class MT5BridgeService:
         params: dict[str, Any] = {
             "timeframe": timeframe,
         }
+
+        if expected_login is not None:
+            params["expected_login"] = expected_login
+            params["expected_server"] = expected_server
 
         if start is not None:
             params["start"] = start.isoformat()
